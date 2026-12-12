@@ -5,4 +5,5 @@ install-name:    '/System/Library/PrivateFrameworks/Preferences.framework/Prefer
 exports:
   - targets:         [ arm64-ios, arm64e-ios ]
     objc-classes:    [ PSListController, PSSpecifier ]
+    objc-ivars:      [ PSListController._specifiers ]
 ...

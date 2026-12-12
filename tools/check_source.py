@@ -79,6 +79,27 @@ def check_plists() -> None:
     print(f"[OK] {len(plists)} plist files parsed cleanly")
 
 
+def check_preferences_stub() -> None:
+    stub_path = os.path.join(ROOT, "Prefs", "Stubs", "Preferences.framework", "Preferences.tbd")
+    with open(stub_path, "r", encoding="utf-8") as fp:
+        stub = fp.read()
+    target_lists = re.findall(r"targets:\s*\[([^]]+)\]", stub)
+    assert len(target_lists) == 2, "Preferences stub must declare file and export targets"
+    for targets in target_lists:
+        assert {t.strip() for t in targets.split(",")} == {"arm64-ios", "arm64e-ios"}, (
+            "Preferences exports must cover both arm64 and arm64e"
+        )
+    classes = re.search(r"objc-classes:\s*\[([^]]+)\]", stub)
+    assert classes and {t.strip() for t in classes.group(1).split(",")} >= {
+        "PSListController", "PSSpecifier"
+    }, "Missing Preferences class exports"
+    ivars = re.search(r"objc-ivars:\s*\[([^]]+)\]", stub)
+    assert ivars and "PSListController._specifiers" in {
+        t.strip() for t in ivars.group(1).split(",")
+    }, "Missing _OBJC_IVAR_$_PSListController._specifiers export"
+    print("[OK] Preferences classes & _specifiers ivar exported for both architectures")
+
+
 def check_metal_source() -> None:
     metal_path = os.path.join(ROOT, "Sources", "LiquidAlertShaders.metal")
     with open(metal_path, "r", encoding="utf-8") as fp:
@@ -147,6 +168,7 @@ def check_clang_syntax() -> None:
 def main() -> None:
     check_c99_forward_decls()
     check_plists()
+    check_preferences_stub()
     check_metal_source()
     check_clang_syntax()
     print("ALL_CHECKS_PASSED")
