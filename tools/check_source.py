@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Local static gate: C99 forward declarations, plist validity, Metal shader sanity, and arm64/arm64e clang syntax check."""
+
+import os
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def check_c99_forward_decls() -> None:
+    src_files = [
+        os.path.join(ROOT, "Sources", "LiquidAlertRuntime.m"),
+        os.path.join(ROOT, "Sources", "LiquidAlertGlassView.m"),
+        os.path.join(ROOT, "Sources", "Tweak.m"),
+        os.path.join(ROOT, "Prefs", "LiquidAlertPrefsController.m"),
+    ]
+    def_re = re.compile(r"^\s*static\s+[\w\s\*<>]+\b([A-Za-z_]\w*)\s*\([^;]*\)\s*\{")
+    decl_re = re.compile(r"^\s*static\s+[\w\s\*<>]+\b([A-Za-z_]\w*)\s*\([^)]*\)\s*;")
+
+    errors = []
+    for path in src_files:
+        with open(path, "r", encoding="utf-8") as fp:
+            lines = fp.readlines()
+
+        decls = {}
+        defs = {}
+        for idx, line in enumerate(lines, 1):
+            m = decl_re.match(line)
+            if m:
+                decls.setdefault(m.group(1), idx)
+            m = def_re.match(line)
+            if m:
+                defs[m.group(1)] = idx
+
+        for fn, def_line in defs.items():
+            # Skip __attribute__((constructor)) entry point
+            if def_line > 1 and "constructor" in lines[def_line - 2]:
+                continue
+            call_re = re.compile(rf"\b{re.escape(fn)}\s*\(")
+            first_use = None
+            for idx, line in enumerate(lines, 1):
+                if idx == def_line:
+                    break
+                if idx == decls.get(fn):
+                    continue
+                if line.strip().startswith("//"):
+                    continue
+                if call_re.search(line):
+                    first_use = idx
+                    break
+            if first_use is not None and (fn not in decls or decls[fn] > first_use):
+                errors.append(
+                    f"{os.path.relpath(path, ROOT)}: static function '{fn}' used at line {first_use} before definition at line {def_line} without forward declaration"
+                )
+
+    if errors:
+        raise RuntimeError("C99 forward declaration check failed:\n" + "\n".join(errors))
+    print("[OK] C99 forward declarations verified across all ObjC sources")
+
+
+def check_plists() -> None:
+    plists = [
+        "Packaging/LiquidAlert.plist",
+        "Packaging/libSandy_rootless.plist",
+        "Packaging/libSandy_roothide.plist",
+        "Prefs/entry.plist",
+        "Prefs/Resources/Info.plist",
+        "Prefs/Resources/Root.plist",
+    ]
+    for rel in plists:
+        full = os.path.join(ROOT, rel)
+        with open(full, "rb") as fp:
+            data = plistlib.load(fp)
+        assert isinstance(data, dict) and len(data) > 0, f"Empty plist: {rel}"
+    print(f"[OK] {len(plists)} plist files parsed cleanly")
+
+
+def check_metal_source() -> None:
+    metal_path = os.path.join(ROOT, "Sources", "LiquidAlertShaders.metal")
+    with open(metal_path, "r", encoding="utf-8") as fp:
+        src = fp.read()
+    for token in ("la_glass_vertex", "la_glass_fragment", "la_round_rect_sdf", "la_sample_frosted", "GOLDEN_ANGLE"):
+        assert token in src, f"Missing Metal shader token: {token}"
+    # Verify uniform struct field count matches Objective-C LAMetalUniforms
+    m_metal = re.search(r"struct\s+LAGlassUniforms\s*\{(.*?)\};", src, re.S)
+    assert m_metal, "LAGlassUniforms struct not found"
+    metal_fields = [l.strip() for l in m_metal.group(1).splitlines() if l.strip() and not l.strip().startswith("//")]
+
+    with open(os.path.join(ROOT, "Sources", "LiquidAlertGlassView.m"), "r", encoding="utf-8") as fp:
+        objc = fp.read()
+    m_objc = re.search(r"typedef\s+struct\s*\{(.*?)\}\s*LAMetalUniforms;", objc, re.S)
+    assert m_objc, "LAMetalUniforms struct not found"
+    objc_fields = [l.strip() for l in m_objc.group(1).splitlines() if l.strip() and not l.strip().startswith("//")]
+    assert len(metal_fields) == len(objc_fields), (
+        f"Uniform struct field count mismatch: Metal={len(metal_fields)} vs ObjC={len(objc_fields)}"
+    )
+    print(f"[OK] Metal shader & uniform layout verified ({len(metal_fields)} fields)")
+
+
+def check_clang_syntax() -> None:
+    clang = shutil.which("clang-19") or shutil.which("clang")
+    if not clang:
+        print("[SKIP] clang not found")
+        return
+
+    sdk_candidates = [
+        "/opt/theos/sdks/iPhoneOS16.5.sdk",
+        "/tmp/sdk/iPhoneOS16.5.sdk",
+        "/tmp/qqsdk/iPhoneOS16.5.sdk",
+    ]
+    sdk = next((p for p in sdk_candidates if os.path.isdir(p)), None)
+    if not sdk:
+        print("[SKIP] iPhoneOS SDK not found locally")
+        return
+
+    sources = [
+        "Sources/LiquidAlertRuntime.m",
+        "Sources/LiquidAlertGlassView.m",
+        "Sources/Tweak.m",
+        "Prefs/LiquidAlertPrefsController.m",
+    ]
+    checked = 0
+    for arch, triple in (("arm64", "arm64-apple-ios15.0"), ("arm64e", "arm64e-apple-ios15.0")):
+        for rel in sources:
+            full = os.path.join(ROOT, rel)
+            cmd = [
+                clang,
+                "-fsyntax-only",
+                "-target", triple,
+                "-isysroot", sdk,
+                "-fobjc-arc",
+                "-Wall", "-Wextra", "-Werror",
+                "-Wno-unused-command-line-argument",
+                full,
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                raise RuntimeError(f"Syntax check failed for {rel} ({arch}):\n{res.stderr}")
+            checked += 1
+    print(f"[OK] {checked}/{checked} dual-arch (arm64 + arm64e) clang -Wall -Wextra -Werror syntax checks passed")
+
+
+def main() -> None:
+    check_c99_forward_decls()
+    check_plists()
+    check_metal_source()
+    check_clang_syntax()
+    print("ALL_CHECKS_PASSED")
+
+
+if __name__ == "__main__":
+    main()
