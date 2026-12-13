@@ -4,11 +4,17 @@
 #import <QuartzCore/QuartzCore.h>
 #import <simd/simd.h>
 
+// Keep layout in sync with LAGlassUniforms in LiquidAlertShaders.metal.
 typedef struct {
-    simd_float2 viewSize;
-    simd_float2 screenSize;
-    simd_float2 originInScreen;
-    float scale;
+    simd_float2 halfSize;
+    simd_float2 pointPerPixel;
+    simd_float2 centerPixel;
+    simd_float2 backdropOriginUV;
+    simd_float2 backdropXUV;
+    simd_float2 backdropYUV;
+    simd_float2 radial;
+    float backdropScale;
+    float renderScale;
     float cornerRadius;
     float blurRadius;
     float tintStrength;
@@ -18,202 +24,109 @@ typedef struct {
     float bendDepth;
     float bendCurve;
     float isDark;
+    float frostTexel;
 } LAMetalUniforms;
-
-// C99 前置声明
-static id<MTLDevice> LASharedMetalDevice(void);
-static id<MTLCommandQueue> LASharedCommandQueue(void);
-static id<MTLRenderPipelineState> LASharedPipelineState(void);
-static id<MTLTexture> LATextureFromUIImage(UIImage *image, id<MTLDevice> device);
-static UIImage *LACaptureBackdropImageExcludingView(UIView *excludedView, CGSize *outScreenSize);
+_Static_assert(sizeof(LAMetalUniforms) == 104, "glass uniforms ABI");
 
 static id<MTLDevice> LASharedMetalDevice(void) {
-    static id<MTLDevice> device = nil;
+    static id<MTLDevice> device;
     static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        device = MTLCreateSystemDefaultDevice();
-    });
+    dispatch_once(&onceToken, ^{ device = MTLCreateSystemDefaultDevice(); });
     return device;
 }
 
 static id<MTLCommandQueue> LASharedCommandQueue(void) {
-    static id<MTLCommandQueue> queue = nil;
+    static id<MTLCommandQueue> queue;
     static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        id<MTLDevice> dev = LASharedMetalDevice();
-        if (dev) {
-            queue = [dev newCommandQueue];
-        }
-    });
+    dispatch_once(&onceToken, ^{ queue = [LASharedMetalDevice() newCommandQueue]; });
     return queue;
 }
 
-static id<MTLRenderPipelineState> LASharedPipelineState(void) {
-    static id<MTLRenderPipelineState> pipeline = nil;
+static id<MTLLibrary> LASharedLibrary(void) {
+    static id<MTLLibrary> library;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        id<MTLDevice> dev = LASharedMetalDevice();
-        if (!dev) return;
-
-        id<MTLLibrary> lib = nil;
-        NSString *bundlePath = LAResolveResourcesBundlePath();
-        if (bundlePath.length > 0) {
-            NSString *metallibPath = [bundlePath stringByAppendingPathComponent:@"LiquidAlert.metallib"];
-            if ([[NSFileManager defaultManager] fileExistsAtPath:metallibPath]) {
-                NSURL *url = [NSURL fileURLWithPath:metallibPath];
-                NSError *err = nil;
-                lib = [dev newLibraryWithURL:url error:&err];
-            }
-        }
-        if (!lib) return;
-
-        id<MTLFunction> vertFn = [lib newFunctionWithName:@"la_glass_vertex"];
-        id<MTLFunction> fragFn = [lib newFunctionWithName:@"la_glass_fragment"];
-        if (!vertFn || !fragFn) return;
-
-        MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
-        desc.vertexFunction = vertFn;
-        desc.fragmentFunction = fragFn;
-        desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-        desc.colorAttachments[0].blendingEnabled = YES;
-        desc.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
-        desc.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
-        desc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
-        desc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-        desc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
-        desc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-
-        NSError *pipeErr = nil;
-        pipeline = [dev newRenderPipelineStateWithDescriptor:desc error:&pipeErr];
+        NSString *bundle = LAResolveResourcesBundlePath();
+        if (bundle.length == 0) return;
+        NSURL *url = [NSURL fileURLWithPath:[bundle stringByAppendingPathComponent:@"LiquidAlert.metallib"]];
+        library = [LASharedMetalDevice() newLibraryWithURL:url error:NULL];
     });
+    return library;
+}
+
+static id<MTLRenderPipelineState> LAMakePipeline(NSString *fragment) {
+    id<MTLLibrary> library = LASharedLibrary();
+    id<MTLFunction> vertex = [library newFunctionWithName:@"la_glass_vertex"];
+    id<MTLFunction> frag = [library newFunctionWithName:fragment];
+    if (!vertex || !frag) return nil;
+    MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+    desc.vertexFunction = vertex;
+    desc.fragmentFunction = frag;
+    desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    // Neither pass blends: the final fragment already writes premultiplied RGBA.
+    return [LASharedMetalDevice() newRenderPipelineStateWithDescriptor:desc error:NULL];
+}
+
+static id<MTLRenderPipelineState> LAMaterialPipeline(void) {
+    static id<MTLRenderPipelineState> pipeline;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ pipeline = LAMakePipeline(@"la_glass_fragment"); });
     return pipeline;
 }
 
-static id<MTLTexture> LATextureFromUIImage(UIImage *image, id<MTLDevice> device) {
-    if (!image || !device) return nil;
-    CGImageRef cgImg = image.CGImage;
-    if (!cgImg) return nil;
-
-    size_t width = CGImageGetWidth(cgImg);
-    size_t height = CGImageGetHeight(cgImg);
-    if (width == 0 || height == 0) return nil;
-
-    // 限制抓屏纹理最大边长 1024px，兼顾清晰度与瞬时上传速度
-    size_t maxDim = 1024;
-    if (width > maxDim || height > maxDim) {
-        double ratio = (double)maxDim / (double)(width > height ? width : height);
-        width = (size_t)MAX(1.0, floor((double)width * ratio));
-        height = (size_t)MAX(1.0, floor((double)height * ratio));
-    }
-
-    size_t bytesPerRow = width * 4;
-    void *rawData = calloc(height, bytesPerRow);
-    if (!rawData) return nil;
-
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGBitmapInfo bitmapInfo = kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst;
-    CGContextRef ctx = CGBitmapContextCreate(rawData, width, height, 8, bytesPerRow, cs, bitmapInfo);
-    CGColorSpaceRelease(cs);
-    if (!ctx) {
-        free(rawData);
-        return nil;
-    }
-
-    CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
-    CGContextDrawImage(ctx, CGRectMake(0, 0, width, height), cgImg);
-    CGContextRelease(ctx);
-
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                  width:width
-                                                                                 height:height
-                                                                              mipmapped:NO];
-    td.usage = MTLTextureUsageShaderRead;
-    id<MTLTexture> tex = [device newTextureWithDescriptor:td];
-    if (tex) {
-        MTLRegion region = MTLRegionMake2D(0, 0, width, height);
-        [tex replaceRegion:region mipmapLevel:0 withBytes:rawData bytesPerRow:bytesPerRow];
-    }
-    free(rawData);
-    return tex;
+static id<MTLRenderPipelineState> LAFrostPipeline(void) {
+    static id<MTLRenderPipelineState> pipeline;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ pipeline = LAMakePipeline(@"la_glass_frost"); });
+    return pipeline;
 }
 
-static UIImage *LACaptureBackdropImageExcludingView(UIView *excludedView, CGSize *outScreenSize) {
-    UIWindow *alertWindow = excludedView.window;
-    UIScreen *screen = alertWindow.screen ?: [UIScreen mainScreen];
-    CGRect bounds = screen.bounds;
-    if (outScreenSize) {
-        *outScreenSize = bounds.size;
-    }
-    if (bounds.size.width < 1.0 || bounds.size.height < 1.0) return nil;
+static CGFloat LARenderScale(UIWindow *window) {
+    // engine.ts caps devicePixelRatio at 2.
+    return MIN(2.0, (window.screen ?: UIScreen.mainScreen).scale);
+}
 
-    // 收集同一屏幕中位于弹窗窗口下方（或弹窗窗口本身但临时隐藏弹窗）的可见窗口
-    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
-    if (@available(iOS 13.0, *)) {
-        UIWindowScene *scene = alertWindow.windowScene;
-        if (scene) {
-            for (UIWindow *w in scene.windows) {
-                if (!w.hidden && w.alpha > 0.01) {
-                    [windows addObject:w];
-                }
-            }
-        }
-    }
-    if (windows.count == 0) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        for (UIWindow *w in [UIApplication sharedApplication].windows) {
-            if (!w.hidden && w.alpha > 0.01) {
-                [windows addObject:w];
-            }
-        }
-#pragma clang diagnostic pop
-    }
-    if (windows.count == 0 && alertWindow) {
-        [windows addObject:alertWindow];
-    }
+static id<MTLTexture> LATextureFromImage(UIImage *image) {
+    CGImageRef cgImage = image.CGImage;
+    if (!cgImage) return nil;
+    size_t w = CGImageGetWidth(cgImage), h = CGImageGetHeight(cgImage);
+    if (!w || !h) return nil;
+    size_t stride = w * 4;
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, stride, cs,
+                                            kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return nil;
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cgImage);
 
-    [windows sortUsingComparator:^NSComparisonResult(UIWindow *a, UIWindow *b) {
-        if (a.windowLevel < b.windowLevel) return NSOrderedAscending;
-        if (a.windowLevel > b.windowLevel) return NSOrderedDescending;
-        return NSOrderedSame;
-    }];
-
-    // 临时隐藏弹窗自身及其压暗遮罩（只为采到纯净的背景画面）
-    BOOL prevHidden = excludedView.hidden;
-    UIView *dimSibling = nil;
-    BOOL prevDimHidden = NO;
-    if (excludedView.superview) {
-        for (UIView *sub in excludedView.superview.subviews) {
-            if (sub != excludedView && !sub.hidden && sub.alpha > 0.01 &&
-                CGRectGetWidth(sub.bounds) >= bounds.size.width * 0.9 &&
-                CGRectGetHeight(sub.bounds) >= bounds.size.height * 0.9) {
-                dimSibling = sub;
-                prevDimHidden = sub.hidden;
-                sub.hidden = YES;
-                break;
-            }
-        }
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                   width:w height:h mipmapped:YES];
+    desc.usage = MTLTextureUsageShaderRead;
+    desc.storageMode = MTLStorageModeShared;
+    id<MTLTexture> texture = [LASharedMetalDevice() newTextureWithDescriptor:desc];
+    if (texture) {
+        [texture replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0
+                     withBytes:CGBitmapContextGetData(ctx) bytesPerRow:stride];
     }
-    excludedView.hidden = YES;
+    CGContextRelease(ctx);
+    if (!texture) return nil;
 
-    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
-    fmt.scale = 1.0; // 1x 抓屏 + 32-tap 高斯磨砂，兼顾性能与平滑度
-    fmt.opaque = YES;
-    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:bounds.size format:fmt];
-    UIImage *img = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        [[UIColor systemBackgroundColor] setFill];
-        [ctx fillRect:bounds];
-        for (UIWindow *w in windows) {
-            if (alertWindow && w.windowLevel > alertWindow.windowLevel) continue;
-            [w drawViewHierarchyInRect:w.bounds afterScreenUpdates:NO];
-        }
-    }];
+    id<MTLCommandBuffer> command = [LASharedCommandQueue() commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+    if (!blit) return nil;
+    [blit generateMipmapsForTexture:texture];
+    [blit endEncoding];
+    [command commit]; // Same serial queue as both render passes.
+    return texture;
+}
 
-    excludedView.hidden = prevHidden;
-    if (dimSibling) {
-        dimSibling.hidden = prevDimHidden;
-    }
-    return img;
+static MTLRenderPassDescriptor *LARenderPass(id<MTLTexture> texture) {
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = texture;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    return pass;
 }
 
 @interface LiquidAlertGlassView ()
@@ -221,208 +134,286 @@ static UIImage *LACaptureBackdropImageExcludingView(UIView *excludedView, CGSize
 @property (nonatomic, strong) CAMetalLayer *metalLayer;
 @property (nonatomic, strong) UIVisualEffectView *fallbackBlurView;
 @property (nonatomic, strong) UIView *fallbackTintView;
+@property (nonatomic, strong) CALayer *outerShadows;
 @property (nonatomic, strong) id<MTLTexture> backdropTexture;
-@property (nonatomic, assign) CGSize capturedScreenSize;
-@property (nonatomic, assign) CGSize lastRenderedSize;
-@property (nonatomic, assign) BOOL lastRenderedDark;
-@property (nonatomic, weak) UIView *hostAlertView;
+@property (nonatomic, strong) id<MTLTexture> frostTexture;
+@property (nonatomic, strong, readwrite) UIImage *capturedBackdrop;
+@property (nonatomic, weak) UIWindow *captureWindow;
+@property (nonatomic, assign) CGRect captureBounds;
 @end
 
-@implementation LiquidAlertGlassView
+@implementation LiquidAlertGlassView {
+    LAMetalUniforms _lastUniforms;
+    BOOL _hasFrame;
+    NSUInteger _renderGeneration;
+}
 
 - (instancetype)initWithFrame:(CGRect)frame config:(LAConfig)config {
     self = [super initWithFrame:frame];
-    if (self) {
-        _config = config;
-        self.userInteractionEnabled = NO;
-        self.backgroundColor = [UIColor clearColor];
-        self.clipsToBounds = NO;
+    if (!self) return nil;
+    _config = config;
+    self.userInteractionEnabled = NO;
+    self.opaque = NO;
+    self.backgroundColor = UIColor.clearColor;
+    self.clipsToBounds = NO;
 
-        // 兜底系统磨砂层（在 Metal 纹理尚未就绪或无 Metal 时提供平滑视觉）
-        UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
-        _fallbackBlurView = [[UIVisualEffectView alloc] initWithEffect:blur];
-        _fallbackBlurView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        _fallbackBlurView.frame = self.bounds;
-        _fallbackBlurView.layer.cornerRadius = config.cornerRadius;
-        _fallbackBlurView.layer.cornerCurve = kCACornerCurveContinuous;
-        _fallbackBlurView.layer.masksToBounds = YES;
-        [self addSubview:_fallbackBlurView];
+    _outerShadows = [CALayer layer];
+    _outerShadows.mask = [CAShapeLayer layer];
+    [self.layer addSublayer:_outerShadows];
+    // GlassCard's two box shadows plus GlassDialog's deeper one, outside the pane only.
+    const CGFloat offset[] = {16.5, 26.4, 28.0};
+    const CGFloat blur[] = {36.0, 55.9, 70.0};
+    const float opacity[] = {0.08f, 0.08f, 0.16f};
+    for (NSUInteger i = 0; i < 3; ++i) {
+        CALayer *shadow = [CALayer layer];
+        shadow.shadowColor = UIColor.blackColor.CGColor;
+        shadow.shadowOpacity = opacity[i];
+        shadow.shadowOffset = CGSizeMake(0, offset[i]);
+        shadow.shadowRadius = blur[i] * 0.5; // CSS box-shadow blur to CA radius.
+        [_outerShadows addSublayer:shadow];
+    }
 
-        _fallbackTintView = [[UIView alloc] initWithFrame:self.bounds];
-        _fallbackTintView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        [_fallbackBlurView.contentView addSubview:_fallbackTintView];
+    _fallbackBlurView = [[UIVisualEffectView alloc] initWithEffect:
+                         [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial]];
+    _fallbackBlurView.userInteractionEnabled = NO;
+    _fallbackBlurView.layer.masksToBounds = YES;
+    [self addSubview:_fallbackBlurView];
+    _fallbackTintView = [UIView new];
+    [_fallbackBlurView.contentView addSubview:_fallbackTintView];
 
-        // Metal 液态折射层
-        id<MTLDevice> dev = LASharedMetalDevice();
-        id<MTLRenderPipelineState> pipe = LASharedPipelineState();
-        if (dev && pipe) {
-            _metalLayer = [CAMetalLayer layer];
-            _metalLayer.device = dev;
-            _metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-            _metalLayer.framebufferOnly = YES;
-            _metalLayer.opaque = NO;
-            _metalLayer.contentsScale = [UIScreen mainScreen].scale;
-            _metalLayer.frame = self.bounds;
-            [self.layer addSublayer:_metalLayer];
-        }
-
-        [self updateShadowAndFallbackAppearance];
+    if (LASharedMetalDevice() && LAMaterialPipeline()) {
+        _metalLayer = [CAMetalLayer layer];
+        _metalLayer.device = LASharedMetalDevice();
+        _metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        _metalLayer.colorspace = cs;
+        CGColorSpaceRelease(cs);
+        _metalLayer.framebufferOnly = YES;
+        _metalLayer.opaque = NO;
+        _metalLayer.hidden = YES;
+        [self.layer addSublayer:_metalLayer];
     }
     return self;
 }
 
 - (BOOL)isDarkMode {
-    if (@available(iOS 13.0, *)) {
-        return self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
-    }
-    return NO;
+    return self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
 }
 
-- (void)updateShadowAndFallbackAppearance {
-    BOOL dark = [self isDarkMode];
-    CGFloat radius = self.config.cornerRadius;
+- (CGFloat)paneRadius {
+    return MAX(0, MIN(self.config.cornerRadius, MIN(self.bounds.size.width, self.bounds.size.height) / 2.0));
+}
 
+- (void)updateAppearance {
+    const BOOL dark = [self isDarkMode];
+    const CGFloat radius = [self paneRadius];
+    self.fallbackBlurView.frame = self.bounds;
+    self.fallbackTintView.frame = (CGRect){CGPointZero, self.bounds.size};
     self.fallbackBlurView.layer.cornerRadius = radius;
-    self.fallbackTintView.backgroundColor = dark
-        ? [UIColor colorWithWhite:0.04 alpha:self.config.tintStrength * 0.55]
-        : [UIColor colorWithWhite:1.0 alpha:self.config.tintStrength * 0.65];
+    self.fallbackBlurView.layer.borderWidth = 0.30;
+    self.fallbackBlurView.layer.borderColor = [UIColor colorWithWhite:dark ? 1 : 0 alpha:dark ? 0.79 : 0.08].CGColor;
+    self.fallbackTintView.backgroundColor = [UIColor colorWithWhite:dark ? 0 : 1 alpha:self.config.tintStrength];
 
-    self.fallbackBlurView.layer.borderWidth = 0.5;
-    self.fallbackBlurView.layer.borderColor = dark
-        ? [UIColor colorWithWhite:1.0 alpha:0.32].CGColor
-        : [UIColor colorWithWhite:1.0 alpha:0.55].CGColor;
-
-    // 柔和深投影（对齐 GlassDialog: 0 28px 70px rgba(0,0,0,0.16)）
-    self.layer.shadowColor = [UIColor blackColor].CGColor;
-    self.layer.shadowOpacity = dark ? 0.42f : 0.18f;
-    self.layer.shadowRadius = 26.0;
-    self.layer.shadowOffset = CGSizeMake(0.0, 12.0);
-    if (CGRectGetWidth(self.bounds) > 1.0 && CGRectGetHeight(self.bounds) > 1.0) {
-        self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.bounds cornerRadius:radius].CGPath;
+    CGRect pane = (CGRect){CGPointZero, self.bounds.size};
+    self.outerShadows.frame = self.bounds;
+    UIBezierPath *shape = [UIBezierPath bezierPathWithRoundedRect:pane cornerRadius:radius];
+    for (CALayer *shadow in self.outerShadows.sublayers) {
+        shadow.frame = pane;
+        shadow.shadowPath = shape.CGPath;
     }
+    CAShapeLayer *outerMask = (CAShapeLayer *)self.outerShadows.mask;
+    UIBezierPath *ring = [UIBezierPath bezierPathWithRect:CGRectInset(pane, -160, -160)];
+    [ring appendPath:shape];
+    outerMask.frame = pane;
+    outerMask.fillRule = kCAFillRuleEvenOdd;
+    outerMask.path = ring.CGPath;
 }
 
 - (void)applyConfig:(LAConfig)config {
     self.config = config;
-    [self updateShadowAndFallbackAppearance];
-    [self renderMetalFrameIfPossible];
+    [self setNeedsLayout];
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    [self setNeedsLayout];
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    self.fallbackBlurView.frame = self.bounds;
-    if (self.metalLayer) {
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        self.metalLayer.frame = self.bounds;
-        CGFloat scale = self.window.screen.scale ?: [UIScreen mainScreen].scale;
-        self.metalLayer.contentsScale = scale;
-        self.metalLayer.drawableSize = CGSizeMake(
-            MAX(1.0, round(CGRectGetWidth(self.bounds) * scale)),
-            MAX(1.0, round(CGRectGetHeight(self.bounds) * scale))
-        );
-        [CATransaction commit];
-    }
-    [self updateShadowAndFallbackAppearance];
-
-    BOOL dark = [self isDarkMode];
-    if (!CGSizeEqualToSize(self.lastRenderedSize, self.bounds.size) || self.lastRenderedDark != dark) {
-        [self renderMetalFrameIfPossible];
-    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [self updateAppearance];
+    [CATransaction commit];
+    [self renderMetalFrameIfPossible];
 }
 
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
     [super traitCollectionDidChange:previousTraitCollection];
-    if (@available(iOS 13.0, *)) {
-        if ([self.traitCollection hasDifferentColorAppearanceComparedToTraitCollection:previousTraitCollection]) {
-            [self updateShadowAndFallbackAppearance];
-            [self renderMetalFrameIfPossible];
-        }
-    }
+    [self setNeedsLayout];
+}
+
+- (BOOL)captureBackdropFromWindow:(UIWindow *)window {
+    if (!NSThread.isMainThread || !window || !self.metalLayer || window.hidden ||
+        [self isDescendantOfView:window] || CGRectIsEmpty(window.bounds)) return NO;
+
+    CGRect bounds = window.bounds;
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = LARenderScale(window);
+    format.opaque = YES;
+    format.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:bounds.size format:format];
+    __block BOOL drawn = NO;
+    UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        CGRect rect = (CGRect){CGPointZero, bounds.size};
+        [[UIColor.systemBackgroundColor resolvedColorWithTraitCollection:window.traitCollection] setFill];
+        [ctx fillRect:rect];
+        drawn = [window drawViewHierarchyInRect:rect afterScreenUpdates:NO];
+    }];
+    id<MTLTexture> texture = drawn ? LATextureFromImage(image) : nil;
+    if (!texture) return NO;
+    self.capturedBackdrop = image;
+    self.captureWindow = window;
+    self.captureBounds = bounds;
+    self.backdropTexture = texture;
+    _hasFrame = NO;
+    [self setNeedsLayout];
+    return YES;
+}
+
+- (BOOL)hasCaptureForWindow:(UIWindow *)window {
+    return window && self.captureWindow == window && self.capturedBackdrop && CGRectEqualToRect(window.bounds, self.captureBounds);
 }
 
 - (void)refreshBackdropFromHostView:(UIView *)alertRootView {
-    self.hostAlertView = alertRootView;
-    if (!self.metalLayer) return;
+    (void)alertRootView;
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
+}
 
-    id<MTLDevice> dev = LASharedMetalDevice();
-    if (!dev) return;
-
-    CGSize screenSize = CGSizeZero;
-    UIImage *bg = LACaptureBackdropImageExcludingView(alertRootView ?: self, &screenSize);
-    if (!bg) return;
-
-    id<MTLTexture> tex = LATextureFromUIImage(bg, dev);
-    if (tex) {
-        self.backdropTexture = tex;
-        self.capturedScreenSize = screenSize;
-        [self renderMetalFrameIfPossible];
-    }
+- (CGPoint)capturePointForLocalPoint:(CGPoint)local {
+    UIWindow *window = self.window;
+    CGPoint point = [self convertPoint:local toView:window];
+    if (window != self.captureWindow) point = [window convertPoint:point toWindow:self.captureWindow];
+    return point;
 }
 
 - (void)renderMetalFrameIfPossible {
-    if (!self.metalLayer || !self.backdropTexture) {
+    UIWindow *window = self.window;
+    UIWindow *source = self.captureWindow;
+    CGSize size = self.bounds.size;
+    if (!window || !source || !self.metalLayer || !self.backdropTexture ||
+        !CGRectEqualToRect(source.bounds, self.captureBounds) || size.width < 2 || size.height < 2) {
+        ++_renderGeneration;
+        _hasFrame = NO;
+        self.metalLayer.hidden = YES;
         self.fallbackBlurView.hidden = NO;
         return;
     }
-    if (CGRectGetWidth(self.bounds) < 2.0 || CGRectGetHeight(self.bounds) < 2.0) return;
 
-    id<MTLRenderPipelineState> pipe = LASharedPipelineState();
-    id<MTLCommandQueue> queue = LASharedCommandQueue();
-    if (!pipe || !queue) {
-        self.fallbackBlurView.hidden = NO;
-        return;
+    CGFloat scale = LARenderScale(window);
+    // Leave room around the SDF silhouette so its antialiasing isn't clipped.
+    CGRect frame = CGRectInset(self.bounds, -2, -2);
+    NSUInteger width = (NSUInteger)ceil(frame.size.width * scale);
+    NSUInteger height = (NSUInteger)ceil(frame.size.height * scale);
+    CGFloat cx = CGRectGetMidX(self.bounds), cy = CGRectGetMidY(self.bounds);
+    CGPoint c = [self capturePointForLocalPoint:CGPointMake(cx, cy)];
+    CGPoint x = [self capturePointForLocalPoint:CGPointMake(cx + 1, cy)];
+    CGPoint y = [self capturePointForLocalPoint:CGPointMake(cx, cy + 1)];
+    CGRect captured = self.captureBounds;
+    CGSize viewport = window.bounds.size;
+    LAMetalUniforms u = {
+        .halfSize = {size.width * 0.5, size.height * 0.5},
+        .pointPerPixel = {frame.size.width / width, frame.size.height / height},
+        .centerPixel = {width * 0.5, height * 0.5},
+        .backdropOriginUV = {(c.x - captured.origin.x) / captured.size.width, (c.y - captured.origin.y) / captured.size.height},
+        .backdropXUV = {(x.x - c.x) / captured.size.width, (x.y - c.y) / captured.size.height},
+        .backdropYUV = {(y.x - c.x) / captured.size.width, (y.y - c.y) / captured.size.height},
+        .radial = {0.065 * viewport.width, 0.065 * viewport.height},
+        .backdropScale = (float)(self.backdropTexture.width / captured.size.width),
+        .renderScale = (float)scale,
+        .cornerRadius = (float)[self paneRadius],
+        .blurRadius = MAX(0.0f, self.config.blurRadius),
+        .tintStrength = MIN(1.0f, MAX(0.0f, self.config.tintStrength)),
+        .frostMix = LA_DEFAULT_FROST_MIX,
+        .frostEdge = LA_DEFAULT_FROST_EDGE,
+        .saturation = LA_DEFAULT_SATURATION,
+        .bendDepth = self.config.bendDepth,
+        .bendCurve = LA_DEFAULT_BEND_CURVE,
+        .isDark = [self isDarkMode] ? 1.0f : 0.0f,
+    };
+    // FROST_PASS in engine.ts: only precompute frost when a large, soft pane benefits.
+    id<MTLRenderPipelineState> frostPipe = nil;
+    float sigma = u.blurRadius * MIN(1.0f, u.frostEdge) * u.renderScale;
+    if (sigma >= 5.0f && size.width * size.height * scale * scale >= 150000) {
+        NSUInteger texel = MIN(3, (NSUInteger)floorf(sigma / 2.5f));
+        frostPipe = LAFrostPipeline();
+        if (texel >= 2 && frostPipe) {
+            NSUInteger fw = (width + texel - 1) / texel + 1, fh = (height + texel - 1) / texel + 1;
+            if (self.frostTexture.width != fw || self.frostTexture.height != fh) {
+                MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                                width:fw height:fh mipmapped:NO];
+                desc.storageMode = MTLStorageModePrivate;
+                desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                self.frostTexture = [LASharedMetalDevice() newTextureWithDescriptor:desc];
+            }
+            if (self.frostTexture) u.frostTexel = (float)texel;
+        }
+    } else {
+        self.frostTexture = nil;
+    }
+    if (_hasFrame && memcmp(&_lastUniforms, &u, sizeof(u)) == 0 && CGRectEqualToRect(frame, self.metalLayer.frame)) return;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.metalLayer.frame = frame;
+    self.metalLayer.contentsScale = scale;
+    self.metalLayer.drawableSize = CGSizeMake(width, height);
+    self.metalLayer.hidden = NO;
+    [CATransaction commit];
+
+    id<MTLCommandBuffer> command = [LASharedCommandQueue() commandBuffer];
+    if (!command) return;
+    if (u.frostTexel >= 2.0f) {
+        id<MTLRenderCommandEncoder> pre = [command renderCommandEncoderWithDescriptor:LARenderPass(self.frostTexture)];
+        if (pre) {
+            [pre setRenderPipelineState:frostPipe];
+            [pre setFragmentTexture:self.backdropTexture atIndex:0];
+            [pre setFragmentBytes:&u length:sizeof(u) atIndex:0];
+            [pre drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [pre endEncoding];
+        } else {
+            u.frostTexel = 0;
+        }
     }
 
     id<CAMetalDrawable> drawable = [self.metalLayer nextDrawable];
     if (!drawable) return;
+    id<MTLRenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:LARenderPass(drawable.texture)];
+    if (!encoder) return;
+    [encoder setRenderPipelineState:LAMaterialPipeline()];
+    [encoder setFragmentTexture:self.backdropTexture atIndex:0];
+    [encoder setFragmentTexture:(u.frostTexel >= 2.0f ? self.frostTexture : self.backdropTexture) atIndex:1];
+    [encoder setFragmentBytes:&u length:sizeof(u) atIndex:0];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder endEncoding];
 
-    UIWindow *win = self.window;
-    CGRect frameInWin = win ? [self convertRect:self.bounds toView:win] : self.frame;
-    CGSize screenSize = self.capturedScreenSize;
-    if (screenSize.width < 1.0 || screenSize.height < 1.0) {
-        screenSize = (win.screen ?: [UIScreen mainScreen]).bounds.size;
-    }
-
-    CGFloat scale = (win.screen ?: [UIScreen mainScreen]).scale;
-    BOOL dark = [self isDarkMode];
-
-    LAMetalUniforms u;
-    u.viewSize = (simd_float2){ (float)CGRectGetWidth(self.bounds), (float)CGRectGetHeight(self.bounds) };
-    u.screenSize = (simd_float2){ (float)screenSize.width, (float)screenSize.height };
-    u.originInScreen = (simd_float2){ (float)CGRectGetMinX(frameInWin), (float)CGRectGetMinY(frameInWin) };
-    u.scale = (float)scale;
-    u.cornerRadius = self.config.cornerRadius;
-    u.blurRadius = self.config.blurRadius;
-    u.tintStrength = self.config.tintStrength;
-    u.frostMix = LA_DEFAULT_FROST_MIX;
-    u.frostEdge = LA_DEFAULT_FROST_EDGE;
-    u.saturation = LA_DEFAULT_SATURATION;
-    u.bendDepth = self.config.bendDepth;
-    u.bendCurve = LA_DEFAULT_BEND_CURVE;
-    u.isDark = dark ? 1.0f : 0.0f;
-
-    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-    rpd.colorAttachments[0].texture = drawable.texture;
-    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
-    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
-
-    id<MTLCommandBuffer> cmd = [queue commandBuffer];
-    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
-    [enc setRenderPipelineState:pipe];
-    [enc setFragmentTexture:self.backdropTexture atIndex:0];
-    [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    [enc endEncoding];
-
-    [cmd presentDrawable:drawable];
-    [cmd commit];
-
-    self.lastRenderedSize = self.bounds.size;
-    self.lastRenderedDark = dark;
-    // Metal 帧渲染成功后隐藏兜底毛玻璃，露出纯净液态玻璃折射
-    self.fallbackBlurView.hidden = YES;
+    _lastUniforms = u;
+    _hasFrame = YES;
+    NSUInteger generation = ++_renderGeneration;
+    __weak LiquidAlertGlassView *weakSelf = self;
+    [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        BOOL success = completed.status == MTLCommandBufferStatusCompleted;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LiquidAlertGlassView *view = weakSelf;
+            if (!view || view->_renderGeneration != generation) return;
+            view->_hasFrame = success;
+            view.fallbackBlurView.hidden = success;
+            if (!success) view.metalLayer.hidden = YES;
+        });
+    }];
+    [command presentDrawable:drawable];
+    [command commit];
 }
 
 @end

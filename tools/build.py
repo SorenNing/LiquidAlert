@@ -14,7 +14,7 @@ from mkdeb import build_deb
 
 PACKAGE_ID = "com.ning.liquidalert"
 PACKAGE_NAME = "LiquidAlert"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 MIN_IOS = "15.0"
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -160,6 +160,7 @@ def build_variant(arch: str, dist_dir: str, metallib_path: str) -> dict:
         os.path.join(dyn_dir, "LiquidAlert.plist"),
     )
     shutil.copy2(metallib_path, os.path.join(res_dir, "LiquidAlert.metallib"))
+    shutil.copy2(os.path.join(ROOT, "LICENSE-GlassDialog"), os.path.join(res_dir, "LICENSE-GlassDialog"))
 
     shutil.copy2(prefs_out, os.path.join(prefs_bundle_dir, "LiquidAlertPrefs"))
     shutil.copy2(
@@ -191,8 +192,8 @@ def build_variant(arch: str, dist_dir: str, metallib_path: str) -> dict:
         f"Version: {VERSION}\n"
         f"Architecture: {deb_arch}\n"
         f"Description: iOS 系统居中弹窗液态玻璃样式（Metal 折射磨砂 + 同心圆角胶囊按钮 + 弹性动效）\n"
-        f"Maintainer: Ning\n"
-        f"Author: Ning\n"
+        f"Maintainer: Ning&Bilal Abdullah Gürşen\n"
+        f"Author: Ning&Bilal Abdullah Gürşen\n"
         f"Section: Tweaks\n"
         f"Depends: firmware (>= {MIN_IOS}), mobilesubstrate, preferenceloader\n"
     )

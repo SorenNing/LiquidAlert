@@ -1,13 +1,10 @@
 # LiquidAlert
 
-将 iOS 系统居中弹窗（`UIAlertController` Alert）改造为 **GlassDialog** 风格液态玻璃弹窗。
+为 iOS 的 `UIAlertControllerStyleAlert` 移植 [GlassDialog Alert](https://github.com/bilalgursen/liquid-glass/tree/ce60ac1563d41a28db965233eeb793e6608b7774)（MIT，详见 `LICENSE-GlassDialog`）。
 
-## 特性
-- **Metal 液态玻璃折射着色器**：移植自 `bilalgursen/liquid-glass` `GlassDialog` 光学参数（`blur=10.25`、`tint=0.60`、`frostMix=0.89`、`frostEdge=1.15`、`saturation=1.50`、`bendDepth=0.70`、`bendCurve=12`、`0.3px` 细亮边），仅边缘折射、文字区清晰可读；弹出时单帧渲染驻留，零后台持续耗电。
-- **同心圆角与胶囊按钮**：`38pt` 连续圆角外框 + 胶囊按钮（支持破坏性红底白字/红字灰底切换、主/取消按钮系统蓝、常规半透磨砂胶囊与按压轻缩放反馈）。
-- **弹性进出动效**：弹出 `0.92 → 1.094 → 1.0` 过冲弹簧，关闭 `1.0 → 0.97` 快速收拢，自动尊重系统“减弱动态效果”。
-- **系统原生设置页**：标准 PreferenceLoader `PSListController`，支持开关、参数实时热调与一键弹窗预览。
-- **双架构支持**：同时提供普通无根（`iphoneos-arm64`）与 RootHide（`iphoneos-arm64e`）。
+- 卡片宽 `min(320pt, 窗口宽−32pt)`，默认圆角 38pt，正文左右 22pt，按钮左右 14pt、高 48pt、间距 10pt。取消在逻辑顺序首位，主操作尾随；长按钮自动改为竖排。
+- 在原生弹窗出现前抓取当前窗口一次，不将遮罩或弹窗本身混进玻璃；用同一底图合成 30% 压暗层与 Metal 径向折射、逐采样磨砂和细描边。窗口背景不是实时网页渲染。
+- 保留 UIKit 的呈现与关闭流程。带输入框、未捕获底图、无法获取原动作回调、开启旁白或减弱透明度时保留系统弹窗。老版本自定义设置仍生效，可在原生设置页恢复默认值。
+- 普通无根 `iphoneos-arm64` 与 RootHide `iphoneos-arm64e`；iOS 15+。视觉和交互以实际设备为准。
 
-## 作者
-- Author / Maintainer: `Ning`
+署名：Ning&Bilal Abdullah Gürşen

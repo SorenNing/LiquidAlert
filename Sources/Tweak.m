@@ -1,478 +1,321 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
-#import <objc/message.h>
-#import "LiquidAlertConfig.h"
 #import "LiquidAlertRuntime.h"
 #import "LiquidAlertGlassView.h"
 
-static const void *kLAGlassViewKey = &kLAGlassViewKey;
-static const void *kLAStyledKey = &kLAStyledKey;
-static const void *kLAAnimatedOnceKey = &kLAAnimatedOnceKey;
-static const void *kLAActionPillLayerKey = &kLAActionPillLayerKey;
-static const void *kLAActionStyleKey = &kLAActionStyleKey;
+// Layout translated from bilalgursen/liquid-glass GlassDialog (MIT).
+typedef void (^LAHandler)(UIAlertAction *);
+static char kHandler, kPane, kCapture;
+static IMP gFactory, gAppear, gDisappear, gPresent;
 
-static IMP gOrigAlertViewWillAppear = NULL;
-static IMP gOrigAlertViewDidAppear = NULL;
-static IMP gOrigAlertViewDidLayout = NULL;
-static IMP gOrigAlertViewWillDisappear = NULL;
-static IMP gOrigGroupLayoutSubviews = NULL;
-static IMP gOrigActionSetHighlighted = NULL;
+@interface LAButton : UIButton
+@end
+@implementation LAButton
+- (void)setHighlighted:(BOOL)highlighted {
+    [super setHighlighted:highlighted];
+    [UIView animateWithDuration:0.15 delay:0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
+        self.transform = highlighted && !UIAccessibilityIsReduceMotionEnabled() ? CGAffineTransformMakeScale(0.97,0.97) : CGAffineTransformIdentity;
+    } completion:nil];
+}
+@end
 
-// C99 前置声明
-static BOOL LAIsTargetAlertController(UIAlertController *ac);
-static BOOL LAViewIsDark(UIView *view);
-static UIView *LAFindMainDialogContainer(UIView *rootView);
-static void LAHideNativeBackdropAndSeparators(UIView *view, UIView *glassView, NSInteger depth);
-static void LACollectActionViews(UIView *view, NSMutableArray<UIView *> *outViews, NSInteger depth);
-static UILabel *LAFindFirstLabelInView(UIView *view, NSInteger depth);
-static void LAStyleActionView(UIView *actionView, UIAlertActionStyle style, BOOL isOnlyOrPreferred, LAConfig cfg, BOOL dark);
-static void LAApplyLiquidAlertAppearance(UIAlertController *ac, BOOL triggerBackdropCapture);
-static void LAPlayEntranceSpring(UIView *containerView, LAConfig cfg);
-static void LAPlayExitAnimation(UIView *containerView, LAConfig cfg);
-static void LAAlertViewWillAppear(id self, SEL _cmd, BOOL animated);
-static void LAAlertViewDidAppear(id self, SEL _cmd, BOOL animated);
-static void LAAlertViewDidLayoutSubviews(id self, SEL _cmd);
-static void LAAlertViewWillDisappear(id self, SEL _cmd, BOOL animated);
-static void LAGroupLayoutSubviews(id self, SEL _cmd);
-static void LAActionSetHighlighted(id self, SEL _cmd, BOOL highlighted);
-static void LAInstallHooksOnce(void);
+@interface LAPane : UIView
+@property(nonatomic,weak) UIAlertController *alert;
+@property(nonatomic,strong) UIView *card;
+@property(nonatomic,strong) UIScrollView *scroll;
+@property(nonatomic,strong) LiquidAlertGlassView *glass;
+@property(nonatomic,strong) UILabel *heading;
+@property(nonatomic,strong) UILabel *body;
+@property(nonatomic,copy) NSArray<LAButton *> *buttons;
+@property(nonatomic,strong) UIView *dim;
+@property(nonatomic) LAConfig config;
+@property(nonatomic) BOOL previousHidden;
+@property(nonatomic) BOOL closing;
+- (instancetype)initWithAlert:(UIAlertController *)alert config:(LAConfig)config frame:(CGRect)frame;
+- (void)enter;
+- (void)finish:(BOOL)animated;
+- (void)choose:(LAButton *)button;
+@end
 
-static BOOL LAIsTargetAlertController(UIAlertController *ac) {
-    if (![ac isKindOfClass:[UIAlertController class]]) return NO;
-    // 仅处理居中系统弹窗（UIAlertControllerStyleAlert），不改动底部 ActionSheet 或气泡
-    return ac.preferredStyle == UIAlertControllerStyleAlert;
+@implementation LAPane
+- (instancetype)initWithAlert:(UIAlertController *)alert config:(LAConfig)config frame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    _alert=alert;
+    _config=config;
+    self.overrideUserInterfaceStyle=alert.traitCollection.userInterfaceStyle;
+    self.autoresizingMask=UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.accessibilityViewIsModal=YES;
+    BOOL dark=alert.traitCollection.userInterfaceStyle==UIUserInterfaceStyleDark;
+    UIColor *ink=dark ? UIColor.whiteColor : [UIColor colorWithWhite:23.0/255 alpha:1];
+    _dim=[[UIView alloc] initWithFrame:self.bounds];
+    _dim.autoresizingMask=UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _dim.backgroundColor=[UIColor colorWithWhite:0 alpha:0.30];
+    [self addSubview:_dim];
+    _card=[UIView new];
+    [self addSubview:_card];
+    _scroll=[UIScrollView new];
+    _scroll.contentInsetAdjustmentBehavior=UIScrollViewContentInsetAdjustmentNever;
+    _scroll.showsVerticalScrollIndicator=NO;
+    [_card addSubview:_scroll];
+    _heading=[UILabel new];
+    _heading.accessibilityTraits=UIAccessibilityTraitHeader;
+    _body=[UILabel new];
+    NSArray *labels=@[_heading,_body];
+    NSArray *texts=@[alert.title ?: @"",alert.message ?: @""];
+    for (NSUInteger i=0;i<labels.count;i++) {
+        UILabel *label=labels[i];
+        NSMutableParagraphStyle *p=[NSMutableParagraphStyle new];
+        p.minimumLineHeight=p.maximumLineHeight=i==0 ? 22 : 20;
+        p.lineBreakMode=NSLineBreakByWordWrapping;
+        label.numberOfLines=0;
+        label.attributedText=[[NSAttributedString alloc] initWithString:texts[i] attributes:@{
+            NSFontAttributeName:[UIFont systemFontOfSize:i==0 ? 17 : 15 weight:i==0 ? UIFontWeightSemibold : UIFontWeightRegular],
+            NSForegroundColorAttributeName:[ink colorWithAlphaComponent:i==0 ? 1 : 0.70], NSParagraphStyleAttributeName:p }];
+        [_scroll addSubview:label];
+    }
+    // Logical order: cancel first, preferred (or last non-cancel) trailing.
+    NSArray<UIAlertAction *> *actions=alert.actions;
+    UIAlertAction *primary=alert.preferredAction;
+    if (!primary) for (UIAlertAction *action in actions.reverseObjectEnumerator) if (action.style!=UIAlertActionStyleCancel) { primary=action; break; }
+    if (primary.style==UIAlertActionStyleCancel) primary=nil;
+    NSMutableArray<UIAlertAction *> *ordered=[NSMutableArray new];
+    for (UIAlertAction *action in actions) if (action.style==UIAlertActionStyleCancel) [ordered addObject:action];
+    for (UIAlertAction *action in actions) if (action.style!=UIAlertActionStyleCancel && action!=primary) [ordered addObject:action];
+    if (primary) [ordered addObject:primary];
+    NSMutableArray *buttons=[NSMutableArray new];
+    for (UIAlertAction *action in ordered) {
+        LAButton *button=[LAButton buttonWithType:UIButtonTypeCustom];
+        button.tag=(NSInteger)[actions indexOfObjectIdenticalTo:action];
+        button.enabled=action.enabled;
+        button.alpha=action.enabled ? 1 : 0.4;
+        button.titleLabel.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+        button.titleLabel.lineBreakMode=NSLineBreakByTruncatingTail;
+        [button setTitle:action.title forState:UIControlStateNormal];
+        UIColor *fg=ink;
+        button.backgroundColor=[ink colorWithAlphaComponent:0.10];
+        if (action.style==UIAlertActionStyleDestructive) {
+            UIColor *red=[UIColor colorWithRed:1 green:(dark?66:56)/255.0 blue:(dark?69:60)/255.0 alpha:1];
+            fg=config.destructiveFill ? UIColor.whiteColor : red;
+            if (config.destructiveFill) button.backgroundColor=red;
+        } else if (action==primary) {
+            fg=UIColor.whiteColor;
+            button.backgroundColor=[UIColor colorWithRed:0 green:(dark?145:136)/255.0 blue:1 alpha:1];
+        }
+        [button setTitleColor:fg forState:UIControlStateNormal];
+        button.layer.cornerRadius=24;
+        button.clipsToBounds=YES;
+        [button addTarget:self action:@selector(choose:) forControlEvents:UIControlEventTouchUpInside];
+        [buttons addObject:button];
+        [_scroll addSubview:button];
+    }
+    _buttons=[buttons copy];
+    return self;
 }
 
-static BOOL LAViewIsDark(UIView *view) {
-    if (@available(iOS 13.0, *)) {
-        return view.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGSize size=self.bounds.size;
+    CGFloat w=MIN(320,MAX(1,size.width-32));
+    CGFloat bodyWidth=MAX(1,w-44), buttonWidth=MAX(1,w-28);
+    CGFloat y=23;
+    for (UILabel *label in @[self.heading,self.body]) {
+        if (!label.attributedText.length) continue;
+        if (label==self.body && self.heading.attributedText.length) y+=6;
+        CGFloat lineHeight=label==self.heading ? 22 : 20;
+        CGFloat h=MAX(lineHeight,ceil([label sizeThatFits:CGSizeMake(bodyWidth,CGFLOAT_MAX)].height));
+        label.frame=CGRectMake(22,y,bodyWidth,h);
+        y+=h;
+    }
+    NSUInteger count=self.buttons.count;
+    if (count) {
+        if (y>23) y+=26;
+        CGFloat available=buttonWidth-10;
+        CGFloat leading=available*0.5;
+        BOOL horizontal=count==2;
+        if (horizontal) {
+            CGFloat a=ceil([self.buttons[0] sizeThatFits:CGSizeMake(CGFLOAT_MAX,48)].width)+40;
+            CGFloat b=ceil([self.buttons[1] sizeThatFits:CGSizeMake(CGFLOAT_MAX,48)].width)+40;
+            if (a+b>available) horizontal=NO;
+            else leading=MIN(MAX(leading,a), available-b);
+        }
+        BOOL rtl=self.effectiveUserInterfaceLayoutDirection==UIUserInterfaceLayoutDirectionRightToLeft;
+        for (NSUInteger i=0;i<count;i++) {
+            CGFloat x=14, width=buttonWidth, row=y;
+            if (horizontal) {
+                x+=i==0 ? 0 : leading+10;
+                width=i==0 ? leading : available-leading;
+                if (rtl) x=w-x-width;
+            } else row+=(count-1-i)*58;
+            self.buttons[i].frame=CGRectMake(x,row,width,48);
+        }
+        y+=horizontal ? 48 : 48+(count-1)*58;
+    }
+    y+=14;
+    CGFloat h=MIN(y,MAX(1,size.height-32));
+    self.card.frame=CGRectMake(round((size.width-w)/2), round((size.height-h)/2),w,h);
+    self.glass.frame=self.card.bounds;
+    self.scroll.frame=self.card.bounds;
+    self.scroll.contentSize=CGSizeMake(w,y);
+    self.scroll.scrollEnabled=y>h;
+    self.scroll.layer.cornerRadius=self.config.cornerRadius;
+    self.scroll.clipsToBounds=YES;
+}
+
+- (void)enter {
+    if (!self.config.springMotion) return;
+    CABasicAnimation *fade=[CABasicAnimation animationWithKeyPath:@"opacity"];
+    fade.fromValue=@0; fade.toValue=@1; fade.duration=0.20;
+    fade.timingFunction=[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    [self.card.layer addAnimation:fade forKey:@"la.fade"];
+    [self.dim.layer addAnimation:fade forKey:@"la.dim"];
+    if (UIAccessibilityIsReduceMotionEnabled()) return;
+    CAKeyframeAnimation *motion=[CAKeyframeAnimation animationWithKeyPath:@"transform.scale"];
+    const double points[]={0,.094,.303,.54,.752,.914,1.02,1.076,1.094,1.089,1.07,1.048,1.027,1.011,1,.993,.991,.991,.993,.995,1};
+    NSMutableArray *values=[NSMutableArray new];
+    for (NSUInteger i=0;i<sizeof(points)/sizeof(points[0]);i++) [values addObject:@(0.92+0.08*points[i])];
+    motion.values=values; motion.duration=0.60;
+    [self.card.layer addAnimation:motion forKey:@"la.scale"];
+}
+
+- (void)finish:(BOOL)animated {
+    self.userInteractionEnabled=NO;
+    self.accessibilityElementsHidden=YES;
+    if (!animated || !self.config.springMotion) { [self removeFromSuperview]; return; }
+    [CATransaction begin];
+    [CATransaction setCompletionBlock:^{ [self removeFromSuperview]; }];
+    CAMediaTimingFunction *curve=[CAMediaTimingFunction functionWithControlPoints:0.23 :1 :0.32 :1];
+    for (UIView *view in @[self.card,self.dim]) {
+        CABasicAnimation *fade=[CABasicAnimation animationWithKeyPath:@"opacity"];
+        fade.fromValue=@(view.layer.presentationLayer ? view.layer.presentationLayer.opacity : view.layer.opacity);
+        fade.toValue=@0; fade.duration=0.15; fade.timingFunction=curve;
+        view.layer.opacity=0;
+        [view.layer addAnimation:fade forKey:@"la.fadeOut"];
+    }
+    if (!UIAccessibilityIsReduceMotionEnabled()) {
+        CABasicAnimation *scale=[CABasicAnimation animationWithKeyPath:@"transform.scale"];
+        scale.fromValue=@1; scale.toValue=@0.97; scale.duration=0.15; scale.timingFunction=curve;
+        [self.card.layer addAnimation:scale forKey:@"la.scaleOut"];
+    }
+    [CATransaction commit];
+}
+
+- (void)choose:(LAButton *)button {
+    UIAlertController *alert=self.alert;
+    NSArray *actions=alert.actions;
+    if (self.closing || !alert.presentingViewController || button.tag<0 || (NSUInteger)button.tag>=actions.count) return;
+    UIAlertAction *action=actions[(NSUInteger)button.tag];
+    if (!action.enabled) return;
+    id entry=objc_getAssociatedObject(action,&kHandler);
+    if (!entry) return;
+    self.closing=YES;
+    LAHandler handler=entry==NSNull.null ? nil : (LAHandler)entry;
+    [alert dismissViewControllerAnimated:YES completion:^{ if (handler) handler(action); }];
+}
+
+- (BOOL)accessibilityPerformEscape {
+    NSArray<UIAlertAction *> *actions=self.alert.actions;
+    for (LAButton *button in self.buttons) {
+        if (button.enabled && (NSUInteger)button.tag<actions.count && [actions[(NSUInteger)button.tag] style]==UIAlertActionStyleCancel) {
+            [self choose:button]; return YES;
+        }
     }
     return NO;
 }
+@end
 
-static UIView *LAFindMainDialogContainer(UIView *rootView) {
-    if (!rootView) return nil;
-    // 在 _UIAlertControllerView 内查找承载标题与按钮的主内容圆角容器（通常是 _UIInterfaceActionGroupView 或其直接父容器）
-    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:rootView];
-    UIView *best = nil;
-    while (queue.count > 0) {
-        UIView *cur = queue.firstObject;
-        [queue removeObjectAtIndex:0];
-        NSString *clsName = NSStringFromClass([cur class]);
-        if ([clsName containsString:@"InterfaceActionGroupView"] ||
-            [clsName containsString:@"AlertControllerInterfaceActionGroupView"]) {
-            if (cur.superview && cur.superview != rootView) {
-                return cur.superview;
+static id LAMakeAction(id self, SEL sel, NSString *title, UIAlertActionStyle style, LAHandler handler) {
+    UIAlertAction *action=((id(*)(id,SEL,NSString *,UIAlertActionStyle,LAHandler))gFactory)(self,sel,title,style,handler);
+    objc_setAssociatedObject(action,&kHandler,handler ? (id)[handler copy] : NSNull.null,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return action;
+}
+
+static BOOL LAEligible(UIAlertController *alert, LAConfig config) {
+    if (!config.enabled || !config.capsuleButtons || alert.preferredStyle!=UIAlertControllerStyleAlert || alert.textFields.count || !alert.actions.count) return NO;
+    if (UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsReduceTransparencyEnabled() || UIContentSizeCategoryIsAccessibilityCategory(alert.traitCollection.preferredContentSizeCategory)) return NO;
+    for (UIAlertAction *action in alert.actions) if (!objc_getAssociatedObject(action,&kHandler) || !action.title.length) return NO;
+    return YES;
+}
+
+static void LAPresent(UIViewController *self, SEL sel, UIViewController *target, BOOL animated, void (^completion)(void)) {
+    if ([target isKindOfClass:[UIAlertController class]]) {
+        UIAlertController *alert=(UIAlertController *)target;
+        UIWindow *window=self.viewIfLoaded.window;
+        if (window && !self.presentedViewController) {
+            LAConfig config=LAGetConfig();
+            if (LAEligible(alert,config)) {
+                LiquidAlertGlassView *glass=[[LiquidAlertGlassView alloc] initWithFrame:CGRectZero config:config];
+                if ([glass captureBackdropFromWindow:window]) objc_setAssociatedObject(alert,&kCapture,glass,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
-            return cur;
-        }
-        if (cur != rootView && cur.layer.cornerRadius >= 10.0 && CGRectGetWidth(cur.bounds) > 180.0) {
-            if (!best) best = cur;
-        }
-        for (UIView *sub in cur.subviews) {
-            [queue addObject:sub];
         }
     }
-    return best ?: rootView;
+    ((void(*)(id,SEL,UIViewController *,BOOL,void(^)(void)))gPresent)(self,sel,target,animated,completion);
 }
 
-static void LAHideNativeBackdropAndSeparators(UIView *view, UIView *glassView, NSInteger depth) {
-    if (!view || view == glassView || depth > 14) return;
-    NSString *clsName = NSStringFromClass([view class]);
-
-    // 隐藏原生毛玻璃背景层
-    if ([view isKindOfClass:[UIVisualEffectView class]] ||
-        [clsName containsString:@"BackdropView"] ||
-        [clsName containsString:@"PlatterView"] ||
-        [clsName containsString:@"GroupBackgroundView"]) {
-        view.alpha = 0.0;
-        view.hidden = YES;
-        return;
-    }
-
-    // 隐藏原生弹窗细分割线
-    if ([clsName containsString:@"Separator"] || [clsName containsString:@"Divider"]) {
-        view.alpha = 0.0;
-        view.hidden = YES;
-        return;
-    }
-    CGRect b = view.bounds;
-    if ((b.size.height > 0.0 && b.size.height <= 1.5 && b.size.width > 40.0) ||
-        (b.size.width > 0.0 && b.size.width <= 1.5 && b.size.height > 20.0)) {
-        if (view.subviews.count == 0 && ![view isKindOfClass:[UILabel class]] && ![view isKindOfClass:[UIImageView class]]) {
-            view.alpha = 0.0;
-            view.hidden = YES;
-            return;
-        }
-    }
-
-    // 清除中间容器自带实底色，透出底层液态玻璃
-    if (![view isKindOfClass:[UILabel class]] &&
-        ![view isKindOfClass:[UITextField class]] &&
-        ![view isKindOfClass:[UIImageView class]] &&
-        ![clsName containsString:@"TextField"]) {
-        if (view.backgroundColor && ![view.backgroundColor isEqual:[UIColor clearColor]]) {
-            view.backgroundColor = [UIColor clearColor];
-        }
-    }
-
-    for (UIView *sub in view.subviews) {
-        LAHideNativeBackdropAndSeparators(sub, glassView, depth + 1);
-    }
+static void LAAfterAppear(UIAlertController *alert, SEL sel, BOOL animated) {
+    ((void(*)(id,SEL,BOOL))gAppear)(alert,sel,animated);
+    if (objc_getAssociatedObject(alert,&kPane)) return;
+    LiquidAlertGlassView *glass=objc_getAssociatedObject(alert,&kCapture);
+    objc_setAssociatedObject(alert,&kCapture,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    LAConfig config=LAGetConfig();
+    if (!glass || !LAEligible(alert,config)) return;
+    UIView *root=alert.view;
+    UIWindow *window=root.window;
+    if (!window || root==window || !alert.presentingViewController || ![glass hasCaptureForWindow:window]) return;
+    LAPane *pane=[[LAPane alloc] initWithAlert:alert config:config frame:window.bounds];
+    UIImageView *base=[[UIImageView alloc] initWithImage:glass.capturedBackdrop];
+    base.frame=pane.bounds;
+    base.autoresizingMask=UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [pane insertSubview:base atIndex:0];
+    pane.previousHidden=root.hidden;
+    [glass applyConfig:config];
+    pane.glass=glass;
+    glass.userInteractionEnabled=NO;
+    [pane.card insertSubview:glass atIndex:0];
+    [window addSubview:pane];
+    [pane layoutIfNeeded];
+    [glass refreshBackdropFromHostView:root];
+    root.hidden=YES;
+    objc_setAssociatedObject(alert,&kPane,pane,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (animated) [pane enter];
 }
 
-static void LACollectActionViews(UIView *view, NSMutableArray<UIView *> *outViews, NSInteger depth) {
-    if (!view || depth > 14) return;
-    NSString *clsName = NSStringFromClass([view class]);
-    if ([clsName isEqualToString:@"_UIAlertControllerActionView"] ||
-        [clsName containsString:@"InterfaceActionCustomViewRepresentationView"] ||
-        (![clsName containsString:@"InterfaceActionRepresentationsSequenceView"] &&
-         ([clsName containsString:@"AlertControllerActionView"] || [clsName containsString:@"InterfaceActionView"]))) {
-        if (CGRectGetWidth(view.bounds) > 40.0 && CGRectGetHeight(view.bounds) >= 30.0) {
-            [outViews addObject:view];
-            return;
-        }
+static void LABeforeDisappear(UIAlertController *alert, SEL sel, BOOL animated) {
+    LAPane *pane=objc_getAssociatedObject(alert,&kPane);
+    if (pane) {
+        [pane finish:animated];
+        // Keep the stock card hidden until UIKit's dismissal has completed.
+        id<UIViewControllerTransitionCoordinator> transition=alert.transitionCoordinator;
+        UIView *root=alert.view;
+        BOOL registered=[transition animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+            (void)context;
+            root.hidden=pane.previousHidden;
+        }];
+        if (!registered) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+            if (!objc_getAssociatedObject(alert,&kPane)) root.hidden=pane.previousHidden;
+        });
+        objc_setAssociatedObject(alert,&kPane,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    for (UIView *sub in view.subviews) {
-        LACollectActionViews(sub, outViews, depth + 1);
-    }
+    ((void(*)(id,SEL,BOOL))gDisappear)(alert,sel,animated);
 }
 
-static UILabel *LAFindFirstLabelInView(UIView *view, NSInteger depth) {
-    if (!view || depth > 8) return nil;
-    if ([view isKindOfClass:[UILabel class]]) {
-        UILabel *lbl = (UILabel *)view;
-        if (lbl.text.length > 0 || lbl.attributedText.length > 0) return lbl;
-    }
-    for (UIView *sub in view.subviews) {
-        UILabel *found = LAFindFirstLabelInView(sub, depth + 1);
-        if (found) return found;
-    }
-    return nil;
+static IMP LAReplace(Class cls, SEL sel, IMP replacement) {
+    Method m=class_getInstanceMethod(cls,sel);
+    if (!m) return NULL;
+    IMP original=method_getImplementation(m);
+    class_replaceMethod(cls,sel,replacement,method_getTypeEncoding(m));
+    return original;
 }
 
-static void LAStyleActionView(UIView *actionView, UIAlertActionStyle style, BOOL isPrimaryBlue, LAConfig cfg, BOOL dark) {
-    if (!actionView || !cfg.capsuleButtons) return;
-
-    CGRect bounds = actionView.bounds;
-    if (CGRectGetWidth(bounds) < 20.0 || CGRectGetHeight(bounds) < 20.0) return;
-
-    // 按钮胶囊内缩，留出精致呼吸感，圆角严格等于胶囊半高
-    CGFloat insetX = 8.0;
-    CGFloat insetY = 4.0;
-    CGRect pillRect = CGRectInset(bounds, insetX, insetY);
-    if (CGRectGetHeight(pillRect) < 28.0) {
-        pillRect = CGRectInset(bounds, 4.0, 2.0);
-    }
-    CGFloat pillRadius = CGRectGetHeight(pillRect) * 0.5;
-
-    CALayer *pillLayer = objc_getAssociatedObject(actionView, kLAActionPillLayerKey);
-    if (!pillLayer) {
-        pillLayer = [CALayer layer];
-        [actionView.layer insertSublayer:pillLayer atIndex:0];
-        objc_setAssociatedObject(actionView, kLAActionPillLayerKey, pillLayer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-
-    UIColor *fillColor = nil;
-    UIColor *textColor = nil;
-    UIColor *borderColor = nil;
-
-    if (style == UIAlertActionStyleDestructive) {
-        if (cfg.destructiveFill) {
-            // 贴合截图「删除 App」：iOS 系统红胶囊 + 纯白文字
-            fillColor = dark
-                ? [UIColor colorWithRed:1.00 green:0.27 blue:0.23 alpha:0.92]
-                : [UIColor colorWithRed:0.98 green:0.32 blue:0.33 alpha:0.92];
-            textColor = [UIColor whiteColor];
-            borderColor = [UIColor colorWithWhite:1.0 alpha:0.18];
-        } else {
-            // GlassDialog 原版破坏性样式：柔和半透灰底 + iOS 26 红字
-            fillColor = dark
-                ? [UIColor colorWithWhite:1.0 alpha:0.12]
-                : [UIColor colorWithWhite:0.0 alpha:0.08];
-            textColor = dark
-                ? [UIColor colorWithRed:1.00 green:0.26 blue:0.27 alpha:1.0]
-                : [UIColor colorWithRed:1.00 green:0.22 blue:0.24 alpha:1.0];
-            borderColor = [UIColor colorWithWhite:dark ? 1.0 : 0.0 alpha:0.10];
-        }
-    } else if (isPrimaryBlue) {
-        // 贴合截图「取消」/ 主按钮：iOS 26 系统蓝胶囊（#0088FF / #0091FF）+ 纯白文字
-        fillColor = dark
-            ? [UIColor colorWithRed:0.00 green:0.57 blue:1.00 alpha:0.94]
-            : [UIColor colorWithRed:0.00 green:0.53 blue:1.00 alpha:0.94];
-        textColor = [UIColor whiteColor];
-        borderColor = [UIColor colorWithWhite:1.0 alpha:0.20];
-    } else {
-        // 贴合截图「从主屏幕移除」/ 常规选项：半透磨砂胶囊 + 细亮描边
-        fillColor = dark
-            ? [UIColor colorWithWhite:1.0 alpha:0.14]
-            : [UIColor colorWithWhite:0.0 alpha:0.10];
-        textColor = dark ? [UIColor whiteColor] : [UIColor colorWithWhite:0.08 alpha:1.0];
-        borderColor = dark
-            ? [UIColor colorWithWhite:1.0 alpha:0.22]
-            : [UIColor colorWithWhite:1.0 alpha:0.45];
-    }
-
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    pillLayer.frame = pillRect;
-    pillLayer.cornerRadius = pillRadius;
-    pillLayer.cornerCurve = kCACornerCurveContinuous;
-    pillLayer.backgroundColor = fillColor.CGColor;
-    pillLayer.borderWidth = 0.5;
-    pillLayer.borderColor = borderColor.CGColor;
-    [CATransaction commit];
-
-    objc_setAssociatedObject(actionView, kLAActionStyleKey, @(style), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-
-    UILabel *label = LAFindFirstLabelInView(actionView, 0);
-    if (label) {
-        label.textColor = textColor;
-        if (style == UIAlertActionStyleDestructive || isPrimaryBlue) {
-            label.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
-        } else {
-            label.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightMedium];
-        }
-    }
-}
-
-static void LAApplyLiquidAlertAppearance(UIAlertController *ac, BOOL triggerBackdropCapture) {
-    if (!LAIsTargetAlertController(ac)) return;
-    LAConfig cfg = LAGetConfig();
-    if (!cfg.enabled) return;
-
-    UIView *rootView = ac.view;
-    if (!rootView) return;
-
-    UIView *container = LAFindMainDialogContainer(rootView);
-    if (!container || CGRectGetWidth(container.bounds) < 20.0 || CGRectGetHeight(container.bounds) < 20.0) {
-        return;
-    }
-
-    LiquidAlertGlassView *glass = objc_getAssociatedObject(container, kLAGlassViewKey);
-    if (!glass) {
-        glass = [[LiquidAlertGlassView alloc] initWithFrame:container.bounds config:cfg];
-        glass.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        [container insertSubview:glass atIndex:0];
-        objc_setAssociatedObject(container, kLAGlassViewKey, glass, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    } else {
-        [glass applyConfig:cfg];
-        if (!CGRectEqualToRect(glass.frame, container.bounds)) {
-            glass.frame = container.bounds;
-        }
-        if (container.subviews.firstObject != glass) {
-            [container sendSubviewToBack:glass];
-        }
-    }
-
-    // 同步弹窗外框连续同心圆角（GlassDialog: 38pt），不裁掉外投影
-    container.clipsToBounds = NO;
-    container.backgroundColor = [UIColor clearColor];
-    container.layer.cornerRadius = cfg.cornerRadius;
-    container.layer.cornerCurve = kCACornerCurveContinuous;
-
-    // 隐藏原生毛玻璃底与细分割线
-    LAHideNativeBackdropAndSeparators(container, glass, 0);
-
-    // 胶囊重塑所有按钮
-    if (cfg.capsuleButtons) {
-        NSMutableArray<UIView *> *actionViews = [NSMutableArray array];
-        LACollectActionViews(container, actionViews, 0);
-        NSArray<UIAlertAction *> *actions = ac.actions;
-        BOOL dark = LAViewIsDark(container);
-
-        // 优先按标题匹配 UIAlertAction，防止顺序与视觉排布（如 Cancel 置底）不一致
-        for (NSUInteger i = 0; i < actionViews.count; i++) {
-            UIView *av = actionViews[i];
-            UILabel *lbl = LAFindFirstLabelInView(av, 0);
-            NSString *lblText = lbl.text;
-            UIAlertAction *matched = nil;
-            if (lblText.length > 0) {
-                for (UIAlertAction *act in actions) {
-                    if ([act.title isEqualToString:lblText]) {
-                        matched = act;
-                        break;
-                    }
-                }
-            }
-            if (!matched && i < actions.count) {
-                matched = actions[i];
-            }
-            UIAlertActionStyle style = matched ? matched.style : UIAlertActionStyleDefault;
-            BOOL isPrimaryBlue = (matched && (matched == ac.preferredAction || style == UIAlertActionStyleCancel));
-            if (actions.count == 1 && style == UIAlertActionStyleDefault) {
-                isPrimaryBlue = YES;
-            }
-            LAStyleActionView(av, style, isPrimaryBlue, cfg, dark);
-        }
-    }
-
-    objc_setAssociatedObject(ac, kLAStyledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-
-    if (triggerBackdropCapture && container.window) {
-        [glass refreshBackdropFromHostView:rootView];
-    }
-}
-
-static void LAPlayEntranceSpring(UIView *containerView, LAConfig cfg) {
-    if (!containerView || !cfg.springMotion) return;
-    if (UIAccessibilityIsReduceMotionEnabled()) return;
-
-    // 对齐 GlassDialog: scale 0.92 -> 1.094 -> 1.0 (omega=16, zeta=0.6 -> stiffness=256, damping=19.2)
-    CASpringAnimation *scaleAnim = [CASpringAnimation animationWithKeyPath:@"transform.scale"];
-    scaleAnim.fromValue = @(0.92);
-    scaleAnim.toValue = @(1.0);
-    scaleAnim.mass = 1.0;
-    scaleAnim.stiffness = 256.0;
-    scaleAnim.damping = 19.2;
-    scaleAnim.initialVelocity = 0.0;
-    scaleAnim.duration = MIN(scaleAnim.settlingDuration, 0.65);
-
-    CABasicAnimation *fadeAnim = [CABasicAnimation animationWithKeyPath:@"opacity"];
-    fadeAnim.fromValue = @(0.0);
-    fadeAnim.toValue = @(1.0);
-    fadeAnim.duration = 0.20;
-    fadeAnim.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-
-    [containerView.layer addAnimation:scaleAnim forKey:@"la_dialog_spring_in"];
-    [containerView.layer addAnimation:fadeAnim forKey:@"la_dialog_fade_in"];
-}
-
-static void LAPlayExitAnimation(UIView *containerView, LAConfig cfg) {
-    if (!containerView || !cfg.springMotion) return;
-    if (UIAccessibilityIsReduceMotionEnabled()) return;
-
-    // 对齐 GlassDialog: scale 1.0 -> 0.97 + fade out (0.15s)
-    [UIView animateWithDuration:0.15
-                          delay:0.0
-                        options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState
-                     animations:^{
-        containerView.transform = CGAffineTransformMakeScale(0.97, 0.97);
-        containerView.alpha = 0.0;
-    } completion:nil];
-}
-
-static void LAAlertViewWillAppear(id self, SEL _cmd, BOOL animated) {
-    if (gOrigAlertViewWillAppear) {
-        ((void (*)(id, SEL, BOOL))gOrigAlertViewWillAppear)(self, _cmd, animated);
-    }
-    UIAlertController *ac = (UIAlertController *)self;
-    if (!LAIsTargetAlertController(ac)) return;
-    LAConfig cfg = LAGetConfig();
-    if (!cfg.enabled) return;
-
-    LAApplyLiquidAlertAppearance(ac, NO);
-
-    if (animated && !objc_getAssociatedObject(ac, kLAAnimatedOnceKey)) {
-        objc_setAssociatedObject(ac, kLAAnimatedOnceKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        UIView *container = LAFindMainDialogContainer(ac.view);
-        LAPlayEntranceSpring(container, cfg);
-    }
-}
-
-static void LAAlertViewDidAppear(id self, SEL _cmd, BOOL animated) {
-    if (gOrigAlertViewDidAppear) {
-        ((void (*)(id, SEL, BOOL))gOrigAlertViewDidAppear)(self, _cmd, animated);
-    }
-    UIAlertController *ac = (UIAlertController *)self;
-    if (!LAIsTargetAlertController(ac)) return;
-    LAApplyLiquidAlertAppearance(ac, YES);
-}
-
-static void LAAlertViewDidLayoutSubviews(id self, SEL _cmd) {
-    if (gOrigAlertViewDidLayout) {
-        ((void (*)(id, SEL))gOrigAlertViewDidLayout)(self, _cmd);
-    }
-    UIAlertController *ac = (UIAlertController *)self;
-    if (!LAIsTargetAlertController(ac)) return;
-    BOOL styled = [objc_getAssociatedObject(ac, kLAStyledKey) boolValue];
-    LAApplyLiquidAlertAppearance(ac, !styled);
-}
-
-static void LAAlertViewWillDisappear(id self, SEL _cmd, BOOL animated) {
-    UIAlertController *ac = (UIAlertController *)self;
-    if (animated && LAIsTargetAlertController(ac)) {
-        LAConfig cfg = LAGetConfig();
-        if (cfg.enabled) {
-            UIView *container = LAFindMainDialogContainer(ac.view);
-            LAPlayExitAnimation(container, cfg);
-        }
-    }
-    if (gOrigAlertViewWillDisappear) {
-        ((void (*)(id, SEL, BOOL))gOrigAlertViewWillDisappear)(self, _cmd, animated);
-    }
-}
-
-static void LAGroupLayoutSubviews(id self, SEL _cmd) {
-    if (gOrigGroupLayoutSubviews) {
-        ((void (*)(id, SEL))gOrigGroupLayoutSubviews)(self, _cmd);
-    }
-    UIView *view = (UIView *)self;
-    UIView *parent = view.superview;
-    LiquidAlertGlassView *glass = objc_getAssociatedObject(parent ?: view, kLAGlassViewKey);
-    if (glass) {
-        LAHideNativeBackdropAndSeparators(parent ?: view, glass, 0);
-    }
-}
-
-static void LAActionSetHighlighted(id self, SEL _cmd, BOOL highlighted) {
-    if (gOrigActionSetHighlighted) {
-        ((void (*)(id, SEL, BOOL))gOrigActionSetHighlighted)(self, _cmd, highlighted);
-    }
-    UIView *actionView = (UIView *)self;
-    CALayer *pillLayer = objc_getAssociatedObject(actionView, kLAActionPillLayerKey);
-    if (!pillLayer) return;
-
-    // 胶囊按压轻缩放反馈（对齐 GlassDialog active:scale-[0.97]）
-    [UIView animateWithDuration:0.14
-                          delay:0.0
-                        options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction
-                     animations:^{
-        actionView.transform = highlighted
-            ? CGAffineTransformMakeScale(0.97, 0.97)
-            : CGAffineTransformIdentity;
-        pillLayer.opacity = highlighted ? 0.82f : 1.0f;
-    } completion:nil];
-}
-
-static void LASwizzleMethod(Class cls, SEL sel, IMP replacement, IMP *origOut) {
-    if (!cls || !sel || !replacement || !origOut) return;
-    Method m = class_getInstanceMethod(cls, sel);
-    if (!m) return;
-    *origOut = method_getImplementation(m);
-    if (*origOut == replacement) return;
-    class_replaceMethod(cls, sel, replacement, method_getTypeEncoding(m));
-}
-
-static void LAInstallHooksOnce(void) {
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        // 严格使用纯 C objc_getClass，避免构造期触发 UIKit +initialize 死锁
-        Class alertCls = objc_getClass("UIAlertController");
-        if (alertCls) {
-            LASwizzleMethod(alertCls, @selector(viewWillAppear:), (IMP)LAAlertViewWillAppear, &gOrigAlertViewWillAppear);
-            LASwizzleMethod(alertCls, @selector(viewDidAppear:), (IMP)LAAlertViewDidAppear, &gOrigAlertViewDidAppear);
-            LASwizzleMethod(alertCls, @selector(viewDidLayoutSubviews), (IMP)LAAlertViewDidLayoutSubviews, &gOrigAlertViewDidLayout);
-            LASwizzleMethod(alertCls, @selector(viewWillDisappear:), (IMP)LAAlertViewWillDisappear, &gOrigAlertViewWillDisappear);
-        }
-
-        Class groupCls = objc_getClass("_UIAlertControllerInterfaceActionGroupView");
-        if (!groupCls) groupCls = objc_getClass("_UIInterfaceActionGroupView");
-        if (groupCls) {
-            LASwizzleMethod(groupCls, @selector(layoutSubviews), (IMP)LAGroupLayoutSubviews, &gOrigGroupLayoutSubviews);
-        }
-
-        Class actionCls = objc_getClass("_UIAlertControllerActionView");
-        if (actionCls) {
-            LASwizzleMethod(actionCls, @selector(setHighlighted:), (IMP)LAActionSetHighlighted, &gOrigActionSetHighlighted);
-        }
+__attribute__((constructor)) static void LiquidAlertInit(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once,^{
+        Class alert=objc_getClass("UIAlertController"), action=objc_getClass("UIAlertAction");
+        Class controller=objc_getClass("UIViewController");
+        if (!alert || !action || !controller) return;
+        gFactory=LAReplace(object_getClass(action),@selector(actionWithTitle:style:handler:),(IMP)LAMakeAction);
+        gPresent=LAReplace(controller,@selector(presentViewController:animated:completion:),(IMP)LAPresent);
+        gAppear=LAReplace(alert,@selector(viewDidAppear:),(IMP)LAAfterAppear);
+        gDisappear=LAReplace(alert,@selector(viewWillDisappear:),(IMP)LABeforeDisappear);
     });
-}
-
-__attribute__((constructor))
-static void LiquidAlertInit(void) {
-    @autoreleasepool {
-        LAInstallHooksOnce();
-    }
 }
