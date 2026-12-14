@@ -23,10 +23,13 @@
 
 #define LA_KEY_DESKTOP_APPEARANCE @"DesktopAppearance"
 #define LA_DEFAULT_DESKTOP_APPEARANCE NO
+#define LA_KEY_DESKTOP_DIAGNOSTICS @"DesktopDiagnostics"
+#define LA_DEFAULT_DESKTOP_DIAGNOSTICS NO
 
 typedef struct {
     BOOL enabled;
     BOOL desktopAppearance;
+    BOOL desktopDiagnostics;
     BOOL springMotion;
     BOOL capsuleButtons;
     BOOL destructiveFill;

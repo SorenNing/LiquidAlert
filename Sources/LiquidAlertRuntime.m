@@ -18,6 +18,7 @@ static LAConfig LADefaultConfig(void) {
     LAConfig cfg;
     cfg.enabled = LA_DEFAULT_ENABLED;
     cfg.desktopAppearance = LA_DEFAULT_DESKTOP_APPEARANCE;
+    cfg.desktopDiagnostics = LA_DEFAULT_DESKTOP_DIAGNOSTICS;
     cfg.springMotion = LA_DEFAULT_SPRING_MOTION;
     cfg.capsuleButtons = LA_DEFAULT_CAPSULE_BUTTONS;
     cfg.destructiveFill = LA_DEFAULT_DESTRUCTIVE_FILL;
@@ -39,6 +40,9 @@ static void LAApplyDictToConfig(NSDictionary *dict, LAConfig *cfg) {
     }
     if ((v = dict[LA_KEY_DESKTOP_APPEARANCE]) != nil && [v respondsToSelector:@selector(boolValue)]) {
         cfg->desktopAppearance = [v boolValue];
+    }
+    if ((v = dict[LA_KEY_DESKTOP_DIAGNOSTICS]) != nil && [v respondsToSelector:@selector(boolValue)]) {
+        cfg->desktopDiagnostics = [v boolValue];
     }
     if ((v = dict[LA_KEY_SPRING_MOTION]) != nil && [v respondsToSelector:@selector(boolValue)]) {
         cfg->springMotion = [v boolValue];

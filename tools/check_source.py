@@ -243,9 +243,41 @@ def check_alert_lifecycle() -> None:
                      (root / "Sources/LiquidAlertConfig.h").read_text(), re.M)
     print("[OK] Alert lifecycle: multi-stage mount, native input/action forwarding, queued refresh and teardown")
 
+
+def check_native_routes() -> None:
+    root = Path(ROOT)
+    src = (root / "Sources/Tweak.m").read_text()
+    native = src.split("static LANativeParts *LAResolveNativeParts(", 1)[1].split("static BOOL LASharingNotification(", 1)[0]
+    for required in ("_UIAlertControllerInterfaceActionGroupView", "_UIInterfaceActionGroupHeaderScrollView",
+                     "_UIInterfaceActionRepresentationsSequenceView", 'LAReadObject(group,"backgroundView")',
+                     'LAReadObject(group,"actionSequenceView")', "[actions isDescendantOfView:surface]",
+                     "[header isDescendantOfView:surface]", "parts.decoration.userInteractionEnabled=NO",
+                     "parts.backdrop.hidden=parts.backdropWasHidden", "[parts.decoration removeFromSuperview]"):
+        assert required in native, required
+    assert native.index("belowSubview:backdrop") < native.index("backdrop.hidden=YES")
+    assert re.search(r"if \(attached && !backdrop.hidden\) backdrop.hidden=YES", native)
+    assert "prepareForDismissal" not in native and "dismissViewController" not in native
+    teardown = src.split("static void LADidDisappear(", 1)[1].split("static void LAContentChanged(", 1)[0]
+    assert teardown.index("gDidDisappear") < teardown.index("LARestoreNativeParts(alert)")
+    route = src.split("static LAPane *LAApplyPresentation(", 1)[1].split("static void LAQueueRefresh(", 1)[0]
+    assert route.index("LACommonBlockReason(") < route.index("LAOverlayBlockReason(")
+    assert "LAUseNativeRoute(alert,state,config,NO,excluded)" in route
+    assert route.index("LARestoreNativeParts(alert)") < route.index("[host addSubview:pane]")
+    trace = src.split("static void LATraceRoute(", 1)[1].split("static void LAShowNative(", 1)[0]
+    assert "!gDesktop || !config.desktopDiagnostics" in trace
+    assert not re.search(r"alert\.(title|message|textFields|actions)|bundleIdentifier", trace)
+    assert 'os_log_create("com.ning.liquidalert","desktop-route")' in src
+    assert '"hooks-ready"' in src and '"restored","did-disappear"' in src
+    prefs = plistlib.loads((root / "Prefs/Resources/Root.plist").read_bytes())["items"]
+    assert [item["default"] for item in prefs if item.get("key") == "DesktopDiagnostics"] == [False]
+    assert "#define LA_DEFAULT_DESKTOP_DIAGNOSTICS NO" in (root / "Sources/LiquidAlertConfig.h").read_text()
+    print("[OK] Structured native backdrop, reversible teardown and opt-in desktop route diagnostics")
+
+
 def main() -> None:
     check_c99_forward_decls()
     check_alert_lifecycle()
+    check_native_routes()
     check_plists()
     check_preferences_stub()
     check_glass_platter()

@@ -7,12 +7,13 @@
 #import <unistd.h>
 #import <math.h>
 #import <dlfcn.h>
+#import <os/log.h>
 #import "LiquidAlertRuntime.h"
 #import "LiquidAlertGlassView.h"
 
 // Layout translated from bilalgursen/liquid-glass GlassDialog (MIT).
 typedef void (^LAActionHandler)(UIAlertAction *);
-static char kPane, kNativeStyle, kPresentation, kAction;
+static char kPane, kNativeStyle, kNativeParts, kPresentation, kAction;
 static IMP gDidLoad, gWillAppear, gDidAppear, gWillDisappear, gDidDisappear, gDidLayout;
 static IMP gContentSizeChanged, gTraitsChanged, gAddAction, gAddField, gSetTitle, gSetMessage, gSetPreferred;
 static IMP gActionFactory, gSetEnabled;
@@ -595,6 +596,9 @@ static void LAUpdateNativeCard(UIAlertController *alert, LAConfig config, BOOL p
 @property(nonatomic) BOOL closing;
 @property(nonatomic) BOOL updating;
 @property(nonatomic) BOOL queued;
+@property(nonatomic) unsigned long traceID;
+@property(nonatomic) const char *lastRoute;
+@property(nonatomic) const char *lastReason;
 @end
 @implementation LAPresentation
 @end
@@ -605,6 +609,128 @@ static id LAReadObject(id object, const char *method) {
     NSMethodSignature *sig=[object methodSignatureForSelector:selector];
     if (sig.numberOfArguments!=2 || sig.methodReturnType[0]!='@') return nil;
     return ((id(*)(id,SEL))objc_msgSend)(object,selector);
+}
+
+// A structured path for alerts whose UIKit controls must remain in place.
+// Only the backdrop is substituted; header/actions keep their native owner.
+@interface LANativeParts : NSObject
+@property(nonatomic,weak) UIView *outer;
+@property(nonatomic,weak) UIView *group;
+@property(nonatomic,weak) UIView *header;
+@property(nonatomic,weak) UIView *actions;
+@property(nonatomic,weak) UIView *backdrop;
+@property(nonatomic,strong) UIView *decoration;
+@property(nonatomic,strong) UIVisualEffectView *glass;
+@property(nonatomic,strong) LAGlassPlatterChrome *chrome;
+@property(nonatomic) BOOL backdropWasHidden;
+@property(nonatomic) BOOL dark;
+@end
+@implementation LANativeParts
+@end
+
+static UIView *LAFindUniqueView(UIView *root, Class cls) {
+    if (!root || !cls) return nil;
+    NSMutableArray<UIView *> *queue=[NSMutableArray arrayWithObject:root];
+    UIView *match=nil;
+    for (NSUInteger i=0;i<queue.count;i++) {
+        UIView *view=queue[i];
+        if ([view isKindOfClass:cls]) {
+            if (match) return nil;
+            match=view;
+        }
+        if (queue.count+view.subviews.count>192) return nil;
+        [queue addObjectsFromArray:view.subviews];
+    }
+    return match;
+}
+
+static LANativeParts *LAResolveNativeParts(UIView *root) {
+    if (!root.window || root.hidden || root.alpha<=0.01) return nil;
+    UIView *group=LAFindUniqueView(root,objc_getClass("_UIAlertControllerInterfaceActionGroupView"));
+    UIView *outer=group.superview;
+    if (!outer || ![group isDescendantOfView:root] || outer.window!=root.window) return nil;
+    UIView *header=LAFindUniqueView(group,objc_getClass("_UIInterfaceActionGroupHeaderScrollView"));
+    id actions=LAReadObject(group,"actionSequenceView");
+    id backdrop=LAReadObject(group,"backgroundView");
+    Class sequence=objc_getClass("_UIInterfaceActionRepresentationsSequenceView");
+    if (!header || !sequence || ![actions isKindOfClass:sequence] ||
+        ![actions isKindOfClass:UIView.class] || ![backdrop isKindOfClass:UIView.class]) return nil;
+    UIView *surface=backdrop;
+    if ([surface isKindOfClass:UIVisualEffectView.class]) {
+        UIVisualEffectView *effectView=(UIVisualEffectView *)surface;
+        if (![effectView.effect isKindOfClass:UIBlurEffect.class] || effectView.contentView.subviews.count) return nil;
+    } else if (object_getClass(surface)!=UIView.class || surface.subviews.count || !surface.backgroundColor) {
+        return nil;
+    }
+    CGRect frame=surface.frame;
+    if (!isfinite(frame.origin.x) || !isfinite(frame.origin.y) || !isfinite(frame.size.width) ||
+        !isfinite(frame.size.height) || CGRectIsEmpty(frame)) return nil;
+    if (![actions isDescendantOfView:group] || surface==group || ![surface isDescendantOfView:group] ||
+        [actions isDescendantOfView:surface] || [header isDescendantOfView:surface] ||
+        [surface isDescendantOfView:actions] || [surface isDescendantOfView:header] ||
+        CGRectIsEmpty(surface.bounds) || CGRectIsInfinite(surface.bounds) ||
+        !CGAffineTransformIsIdentity(surface.transform)) return nil;
+    LANativeParts *parts=[LANativeParts new];
+    parts.outer=outer; parts.group=group; parts.header=header; parts.actions=actions; parts.backdrop=surface;
+    return parts;
+}
+
+static void LARestoreNativeParts(UIAlertController *alert) {
+    LANativeParts *parts=objc_getAssociatedObject(alert,&kNativeParts);
+    if (!parts) return;
+    objc_setAssociatedObject(alert,&kNativeParts,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (parts.backdrop.hidden) parts.backdrop.hidden=parts.backdropWasHidden;
+    [parts.chrome detach];
+    [parts.decoration removeFromSuperview];
+    [CATransaction commit];
+}
+
+static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config) {
+    LANativeParts *next=LAResolveNativeParts(alert.viewIfLoaded);
+    LANativeParts *parts=objc_getAssociatedObject(alert,&kNativeParts);
+    if (parts && (!next || parts.outer!=next.outer || parts.group!=next.group ||
+        parts.header!=next.header || parts.actions!=next.actions || parts.backdrop!=next.backdrop ||
+        parts.decoration.superview!=next.backdrop.superview)) {
+        LARestoreNativeParts(alert);
+        parts=nil;
+    }
+    UIView *backdrop=next.backdrop;
+    UIView *parent=backdrop.superview;
+    if (!parent || (!parts && backdrop.hidden)) return NO;
+    BOOL dark=alert.traitCollection.userInterfaceStyle==UIUserInterfaceStyleDark;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (!parts) {
+        parts=next;
+        parts.backdropWasHidden=backdrop.hidden;
+        parts.decoration=[[UIView alloc] initWithFrame:backdrop.frame];
+        parts.decoration.userInteractionEnabled=NO;
+        parts.decoration.accessibilityElementsHidden=YES;
+        parts.glass=[[UIVisualEffectView alloc] initWithEffect:LAGlassPlatterMaterial(dark)];
+        parts.glass.clipsToBounds=YES;
+        parts.glass.layer.cornerCurve=kCACornerCurveContinuous;
+        parts.chrome=[LAGlassPlatterChrome new];
+        parts.dark=dark;
+        [parts.decoration addSubview:parts.glass];
+        [parent insertSubview:parts.decoration belowSubview:backdrop];
+        objc_setAssociatedObject(alert,&kNativeParts,parts,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } else if (parts.dark!=dark) {
+        parts.glass.effect=LAGlassPlatterMaterial(dark);
+        parts.dark=dark;
+    }
+    if (!CGRectEqualToRect(parts.decoration.frame,backdrop.frame)) parts.decoration.frame=backdrop.frame;
+    CGRect body=parts.decoration.bounds;
+    if (!CGRectEqualToRect(parts.glass.frame,body)) parts.glass.frame=body;
+    CGFloat radius=MIN(config.cornerRadius,MIN(body.size.width,body.size.height)/2.0);
+    if (parts.glass.layer.cornerRadius!=radius) parts.glass.layer.cornerRadius=radius;
+    [parts.chrome applyToView:parts.decoration body:body radius:radius dark:dark];
+    BOOL attached=parts.decoration.superview==parent && parts.decoration.window==backdrop.window;
+    if (attached && !backdrop.hidden) backdrop.hidden=YES;
+    [CATransaction commit];
+    if (!attached) LARestoreNativeParts(alert);
+    return attached;
 }
 
 static BOOL LASharingNotification(id item) {
@@ -642,19 +768,51 @@ static BOOL LARequiresStockUI(UIAlertController *alert) {
     return NO;
 }
 
-static BOOL LAOverlayEligible(UIAlertController *alert, LAConfig config) {
-    if (!config.enabled || !config.capsuleButtons || (gDesktop && !config.desktopAppearance)) return NO;
+static const char *LACommonBlockReason(UIAlertController *alert, LAConfig config) {
+    if (!config.enabled) return "disabled";
+    if (gDesktop && !config.desktopAppearance) return "desktop-disabled";
     if (UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsReduceTransparencyEnabled() ||
-        UIContentSizeCategoryIsAccessibilityCategory(alert.traitCollection.preferredContentSizeCategory)) return NO;
-    if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion>25 || LARequiresStockUI(alert)) return NO;
-    if (alert.preferredStyle!=UIAlertControllerStyleAlert && alert.preferredStyle!=UIAlertControllerStyleActionSheet) return NO;
-    // Popovers keep their own anchored presentation and system dismissal behavior.
-    if (alert.preferredStyle==UIAlertControllerStyleActionSheet && alert.traitCollection.userInterfaceIdiom==UIUserInterfaceIdiomPad) return NO;
-    if (!alert.actions.count) return NO;
+        UIContentSizeCategoryIsAccessibilityCategory(alert.traitCollection.preferredContentSizeCategory)) return "accessibility";
+    if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion>25) return "os-version";
+    if (LARequiresStockUI(alert)) return "stock-only";
     for (UIAlertAction *action in alert.actions) {
-        if (!LAStateForAction(action) || !action.title.length || LAReadObject(action,"_contentViewController")) return NO;
+        if (LAReadObject(action,"_contentViewController")) return "custom-action";
     }
-    return YES;
+    return NULL;
+}
+
+// A non-null result explains why the custom layout is not used. No alert text,
+// arguments, app identifiers or action labels are included in diagnostics.
+static const char *LAOverlayBlockReason(UIAlertController *alert, LAConfig config) {
+    if (!config.capsuleButtons) return "native-buttons";
+    if (alert.preferredStyle!=UIAlertControllerStyleAlert && alert.preferredStyle!=UIAlertControllerStyleActionSheet) return "style";
+    if (alert.preferredStyle==UIAlertControllerStyleActionSheet && alert.traitCollection.userInterfaceIdiom==UIUserInterfaceIdiomPad) return "popover";
+    if (!alert.actions.count) return "no-actions";
+    for (UIAlertAction *action in alert.actions) {
+        if (!action.title.length) return "untitled-action";
+        if (!LAStateForAction(action)) return "action-not-captured";
+    }
+    return NULL;
+}
+
+static os_log_t LADesktopLogger(void) {
+    static os_log_t log;
+    static dispatch_once_t once;
+    dispatch_once(&once,^{ log=os_log_create("com.ning.liquidalert","desktop-route"); });
+    return log;
+}
+
+static void LATraceRoute(LAPresentation *state, UIAlertController *alert, LAConfig config,
+                         const char *route, const char *reason) {
+    if (!gDesktop || !config.desktopDiagnostics || !state) return;
+    if (state.lastRoute && state.lastReason && strcmp(state.lastRoute,route)==0 && strcmp(state.lastReason,reason)==0) return;
+    static unsigned long serial;
+    if (!state.traceID) state.traceID=++serial;
+    state.lastRoute=route;
+    state.lastReason=reason;
+    os_log_with_type(LADesktopLogger(),OS_LOG_TYPE_DEFAULT,
+        "id=%lu class=%{public}s style=%ld route=%{public}s reason=%{public}s",
+        state.traceID,object_getClassName(alert),(long)alert.preferredStyle,route,reason);
 }
 
 static void LAShowNative(UIAlertController *alert) {
@@ -675,6 +833,22 @@ static void LAShowNative(UIAlertController *alert) {
     objc_setAssociatedObject(alert,&kPane,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
+static void LAUseNativeRoute(UIAlertController *alert, LAPresentation *state, LAConfig config,
+                             BOOL permitted, const char *reason) {
+    LAShowNative(alert);
+    BOOL canDecorate=permitted && alert.preferredStyle==UIAlertControllerStyleAlert && alert.actions.count;
+    if (canDecorate && LAApplyNativeParts(alert,config)) {
+        LAUpdateNativeCard(alert,config,NO);
+        LATraceRoute(state,alert,config,"native-glass",reason);
+        return;
+    }
+    LARestoreNativeParts(alert);
+    // Keep the older, in-place material fallback for the explicit App setting.
+    LAUpdateNativeCard(alert,config,canDecorate && !gDesktop && !config.capsuleButtons);
+    BOOL materialOnly=objc_getAssociatedObject(alert,&kNativeStyle)!=nil;
+    LATraceRoute(state,alert,config,materialOnly ? "material-only" : "stock",reason);
+}
+
 static LAPane *LAApplyPresentation(UIAlertController *alert, BOOL animated, BOOL rebuild) {
     LAPresentation *state=objc_getAssociatedObject(alert,&kPresentation);
     if (!state.active || state.closing || state.updating || alert.isBeingDismissed) return nil;
@@ -683,18 +857,21 @@ static LAPane *LAApplyPresentation(UIAlertController *alert, BOOL animated, BOOL
     state.updating=YES;
     @try {
         LAConfig config=LAGetConfig();
-        if (!LAOverlayEligible(alert,config)) {
-            LAShowNative(alert);
-            BOOL decorate=!gDesktop && !config.capsuleButtons && config.enabled &&
-                alert.preferredStyle==UIAlertControllerStyleAlert && !LARequiresStockUI(alert);
-            LAUpdateNativeCard(alert,config,decorate);
+        const char *excluded=LACommonBlockReason(alert,config);
+        if (excluded) {
+            LAUseNativeRoute(alert,state,config,NO,excluded);
+            return nil;
+        }
+        const char *blocked=LAOverlayBlockReason(alert,config);
+        if (blocked) {
+            LAUseNativeRoute(alert,state,config,YES,blocked);
             return nil;
         }
         UIView *root=alert.viewIfLoaded;
         UIView *host=alert.presentationController.containerView ?: root.superview;
         if (!root || !host || root==host || [host isKindOfClass:UIWindow.class] || !host.window || CGRectIsEmpty(host.bounds) ||
             [host isDescendantOfView:root] || (root.superview && ![root isDescendantOfView:host])) {
-            LAShowNative(alert);
+            LAUseNativeRoute(alert,state,config,YES,"host-unavailable");
             return nil;
         }
         LAPane *pane=objc_getAssociatedObject(alert,&kPane);
@@ -704,8 +881,9 @@ static LAPane *LAApplyPresentation(UIAlertController *alert, BOOL animated, BOOL
             NSMutableSet<UITextField *> *placed=[NSMutableSet new];
             for (LAFieldPlacement *saved in pane.inputs) [placed addObject:saved.field];
             inputs=LAInputPlacements(alert,root,placed);
-            if (!inputs) { LAShowNative(alert); return nil; }
+            if (!inputs) { LAUseNativeRoute(alert,state,config,YES,"input-hierarchy"); return nil; }
         }
+        LARestoreNativeParts(alert);
         LAUpdateNativeCard(alert,config,NO);
         if (!pane) {
             pane=[[LAPane alloc] initWithAlert:alert config:config frame:host.bounds];
@@ -732,7 +910,7 @@ static LAPane *LAApplyPresentation(UIAlertController *alert, BOOL animated, BOOL
             [NSLayoutConstraint activateConstraints:pane.hostConstraints];
         }
         if (pane.superview!=host || pane.window!=host.window) {
-            LAShowNative(alert);
+            LAUseNativeRoute(alert,state,config,YES,"host-changed");
             return nil;
         }
         [pane mountInputs:inputs];
@@ -740,7 +918,7 @@ static LAPane *LAApplyPresentation(UIAlertController *alert, BOOL animated, BOOL
         if (moved) {
             [pane setNeedsLayout];
             [pane layoutIfNeeded];
-            if (CGRectIsEmpty(pane.card.bounds)) { LAShowNative(alert); return nil; }
+            if (CGRectIsEmpty(pane.card.bounds)) { LAUseNativeRoute(alert,state,config,YES,"empty-layout"); return nil; }
         }
         if (objc_getAssociatedObject(alert,&kPresentation)!=state || state.closing || alert.isBeingDismissed) return nil;
         if (root.alpha!=0) root.alpha=0;
@@ -749,6 +927,7 @@ static LAPane *LAApplyPresentation(UIAlertController *alert, BOOL animated, BOOL
         if (host.subviews.lastObject!=pane) [host bringSubviewToFront:pane];
         if (moved || rebuild || inputs.count) [pane setNeedsLayout];
         if (moved && animated) [pane enter];
+        LATraceRoute(state,alert,config,"overlay","mounted");
         return pane;
     } @finally { state.updating=NO; }
 }
@@ -840,8 +1019,10 @@ static void LADidDisappear(UIAlertController *alert, SEL sel, BOOL animated) {
     if (!state || objc_getAssociatedObject(alert,&kPresentation)!=state) return;
     state.closing=YES;
     state.active=NO;
+    LARestoreNativeParts(alert);
     LAUpdateNativeCard(alert,(LAConfig){0},NO);
     LAShowNative(alert);
+    if (state.traceID) LATraceRoute(state,alert,LAGetConfig(),"restored","did-disappear");
     objc_setAssociatedObject(alert,&kPresentation,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
@@ -926,6 +1107,9 @@ __attribute__((constructor)) static void LiquidAlertInit(void) {
             for (NSUInteger i=0;i<sizeof(hooks)/sizeof(*hooks);i++) {
                 LAHook *hook=&hooks[i];
                 class_replaceMethod(hook->cls,hook->sel,hook->imp,hook->types);
+            }
+            if (gDesktop && LAGetConfig().desktopDiagnostics) {
+                os_log_with_type(LADesktopLogger(),OS_LOG_TYPE_DEFAULT,"hooks-ready");
             }
         });
     }
