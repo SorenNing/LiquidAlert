@@ -38,6 +38,10 @@ static IMP gFactory, gAppear, gDisappear, gPresent;
 - (void)choose:(LAButton *)button;
 @end
 
+static const CGFloat LACardWidth = 328.0;
+static const CGFloat LAButtonHeight = 50.0;
+static const CGFloat LAButtonSpacing = 10.0;
+
 @implementation LAPane
 - (instancetype)initWithAlert:(UIAlertController *)alert config:(LAConfig)config frame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
@@ -68,6 +72,7 @@ static IMP gFactory, gAppear, gDisappear, gPresent;
         NSMutableParagraphStyle *p=[NSMutableParagraphStyle new];
         p.minimumLineHeight=p.maximumLineHeight=i==0 ? 22 : 20;
         p.lineBreakMode=NSLineBreakByWordWrapping;
+        if (i==0) p.alignment=NSTextAlignmentCenter;
         label.numberOfLines=0;
         label.attributedText=[[NSAttributedString alloc] initWithString:texts[i] attributes:@{
             NSFontAttributeName:[UIFont systemFontOfSize:i==0 ? 17 : 15 weight:i==0 ? UIFontWeightSemibold : UIFontWeightRegular],
@@ -89,7 +94,7 @@ static IMP gFactory, gAppear, gDisappear, gPresent;
         button.tag=(NSInteger)[actions indexOfObjectIdenticalTo:action];
         button.enabled=action.enabled;
         button.alpha=action.enabled ? 1 : 0.4;
-        button.titleLabel.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+        button.titleLabel.font=[UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
         button.titleLabel.lineBreakMode=NSLineBreakByTruncatingTail;
         [button setTitle:action.title forState:UIControlStateNormal];
         UIColor *fg=ink;
@@ -103,7 +108,7 @@ static IMP gFactory, gAppear, gDisappear, gPresent;
             button.backgroundColor=[UIColor colorWithRed:0 green:(dark?145:136)/255.0 blue:1 alpha:1];
         }
         [button setTitleColor:fg forState:UIControlStateNormal];
-        button.layer.cornerRadius=24;
+        button.layer.cornerRadius=LAButtonHeight/2;
         button.clipsToBounds=YES;
         [button addTarget:self action:@selector(choose:) forControlEvents:UIControlEventTouchUpInside];
         [buttons addObject:button];
@@ -115,8 +120,9 @@ static IMP gFactory, gAppear, gDisappear, gPresent;
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    CGSize size=self.bounds.size;
-    CGFloat w=MIN(320,MAX(1,size.width-32));
+    CGRect safe=UIEdgeInsetsInsetRect(self.bounds,self.safeAreaInsets);
+    CGSize size=safe.size;
+    CGFloat w=MIN(LACardWidth,MAX(1,size.width-32));
     CGFloat bodyWidth=MAX(1,w-44), buttonWidth=MAX(1,w-28);
     CGFloat y=23;
     for (UILabel *label in @[self.heading,self.body]) {
@@ -130,12 +136,12 @@ static IMP gFactory, gAppear, gDisappear, gPresent;
     NSUInteger count=self.buttons.count;
     if (count) {
         if (y>23) y+=26;
-        CGFloat available=buttonWidth-10;
+        CGFloat available=buttonWidth-LAButtonSpacing;
         CGFloat leading=available*0.5;
         BOOL horizontal=count==2;
         if (horizontal) {
-            CGFloat a=ceil([self.buttons[0] sizeThatFits:CGSizeMake(CGFLOAT_MAX,48)].width)+40;
-            CGFloat b=ceil([self.buttons[1] sizeThatFits:CGSizeMake(CGFLOAT_MAX,48)].width)+40;
+            CGFloat a=ceil([self.buttons[0] sizeThatFits:CGSizeMake(CGFLOAT_MAX,LAButtonHeight)].width)+40;
+            CGFloat b=ceil([self.buttons[1] sizeThatFits:CGSizeMake(CGFLOAT_MAX,LAButtonHeight)].width)+40;
             if (a+b>available) horizontal=NO;
             else leading=MIN(MAX(leading,a), available-b);
         }
@@ -143,17 +149,17 @@ static IMP gFactory, gAppear, gDisappear, gPresent;
         for (NSUInteger i=0;i<count;i++) {
             CGFloat x=14, width=buttonWidth, row=y;
             if (horizontal) {
-                x+=i==0 ? 0 : leading+10;
+                x+=i==0 ? 0 : leading+LAButtonSpacing;
                 width=i==0 ? leading : available-leading;
                 if (rtl) x=w-x-width;
-            } else row+=(count-1-i)*58;
-            self.buttons[i].frame=CGRectMake(x,row,width,48);
+            } else row+=(count-1-i)*(LAButtonHeight+LAButtonSpacing);
+            self.buttons[i].frame=CGRectMake(x,row,width,LAButtonHeight);
         }
-        y+=horizontal ? 48 : 48+(count-1)*58;
+        y+=LAButtonHeight+(horizontal ? 0 : (count-1)*(LAButtonHeight+LAButtonSpacing));
     }
     y+=14;
     CGFloat h=MIN(y,MAX(1,size.height-32));
-    self.card.frame=CGRectMake(round((size.width-w)/2), round((size.height-h)/2),w,h);
+    self.card.frame=CGRectMake(round(CGRectGetMidX(safe)-w/2), round(CGRectGetMidY(safe)-h/2),w,h);
     self.glass.frame=self.card.bounds;
     self.scroll.frame=self.card.bounds;
     self.scroll.contentSize=CGSizeMake(w,y);

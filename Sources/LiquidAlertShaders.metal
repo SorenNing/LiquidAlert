@@ -142,7 +142,7 @@ fragment float4 la_glass_fragment(LAVertexOut in [[stage_in]],
     float luma = dot(glass, float3(0.2126f, 0.7152f, 0.0722f));
     glass = max(mix(float3(luma), glass, u.saturation), float3(0.0));
     glass = mix(glass, float3(1.0f - u.isDark), u.tintStrength);
-    float line = smoothstep(-0.30f - aa, -0.30f + aa, dist);
+    float line = smoothstep(-0.80f - aa, -0.80f + aa, dist);
     glass = mix(glass, float3(u.isDark), line * mix(0.08f, 0.79f, u.isDark));
     // Dark GlassCard outline inherited by GlassDialog.
     float outline = smoothstep(-0.10f - aa, -0.10f + aa, dist);

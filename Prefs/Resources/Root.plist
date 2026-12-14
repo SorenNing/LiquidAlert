@@ -67,7 +67,7 @@
             <key>label</key>
             <string>光学参数（对齐 GlassDialog）</string>
             <key>footerText</key>
-            <string>默认参数：磨砂 10.25、着染 0.60、折射 0.70、圆角 38。</string>
+            <string>默认参数：磨砂 10.25、着染 0.60、折射 0.70、圆角 34。</string>
         </dict>
         <dict>
             <key>cell</key>
@@ -127,7 +127,7 @@
             <key>cell</key>
             <string>PSSliderCell</string>
             <key>default</key>
-            <real>38.0</real>
+            <real>34.0</real>
             <key>min</key>
             <real>20.0</real>
             <key>max</key>

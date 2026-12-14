@@ -210,7 +210,7 @@ static MTLRenderPassDescriptor *LARenderPass(id<MTLTexture> texture) {
     self.fallbackBlurView.frame = self.bounds;
     self.fallbackTintView.frame = (CGRect){CGPointZero, self.bounds.size};
     self.fallbackBlurView.layer.cornerRadius = radius;
-    self.fallbackBlurView.layer.borderWidth = 0.30;
+    self.fallbackBlurView.layer.borderWidth = 0.80;
     self.fallbackBlurView.layer.borderColor = [UIColor colorWithWhite:dark ? 1 : 0 alpha:dark ? 0.79 : 0.08].CGColor;
     self.fallbackTintView.backgroundColor = [UIColor colorWithWhite:dark ? 0 : 1 alpha:self.config.tintStrength];
 

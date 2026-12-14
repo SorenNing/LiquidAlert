@@ -29,7 +29,7 @@
 #define LA_DEFAULT_FROST_MIX        0.89f
 #define LA_DEFAULT_FROST_EDGE       1.15f
 #define LA_DEFAULT_SATURATION       1.50f
-#define LA_DEFAULT_CORNER_RADIUS    38.0f
+#define LA_DEFAULT_CORNER_RADIUS    34.0f
 #define LA_DEFAULT_DIM_ALPHA        0.30f
 
 typedef struct {
