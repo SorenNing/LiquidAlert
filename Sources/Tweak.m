@@ -16,7 +16,7 @@ typedef void (^LAActionHandler)(UIAlertAction *);
 static char kPane, kNativeStyle, kNativeParts, kPresentation, kAction;
 static IMP gDidLoad, gWillAppear, gDidAppear, gWillDisappear, gDidDisappear, gDidLayout;
 static IMP gContentSizeChanged, gTraitsChanged, gAddAction, gAddField, gSetTitle, gSetMessage, gSetPreferred;
-static IMP gActionFactory, gSetEnabled;
+static IMP gActionFactory, gSetEnabled, gSetAttributedTitle, gSetAttributedMessage;
 static BOOL gDesktop;
 
 static id LAReadObject(id object, const char *method);
@@ -121,7 +121,8 @@ static NSArray<UIAlertAction *> *LASystemActionOrder(NSArray<UIAlertAction *> *a
     return ordered;
 }
 
-static UIColor *LASystemActionTextColor(UIAlertAction *action, UILabel *native, UIView *root) {
+static UIColor *LASystemActionTextColor(UIAlertAction *action, UILabel *native, UIView *root, BOOL desktopDelete) {
+    if (desktopDelete || action.style==UIAlertActionStyleDestructive) return UIColor.systemRedColor;
     id color=LAReadObject(action,"_titleTextColor");
     if (![color isKindOfClass:UIColor.class]) color=LAReadObject(action,"titleTextColor");
     if ([color isKindOfClass:UIColor.class]) return color;
@@ -129,7 +130,85 @@ static UIColor *LASystemActionTextColor(UIAlertAction *action, UILabel *native, 
     color=title.length ? [title attribute:NSForegroundColorAttributeName atIndex:0 effectiveRange:NULL] : nil;
     if ([color isKindOfClass:UIColor.class]) return color;
     if (native.textColor) return native.textColor;
-    return action.style==UIAlertActionStyleDestructive ? UIColor.systemRedColor : (root.tintColor ?: UIColor.systemBlueColor);
+    return root.tintColor ?: UIColor.systemBlueColor;
+}
+
+static NSAttributedString *LAAttributedContent(UIAlertController *alert, const char *getter) {
+    id content=LAReadObject(alert,getter);
+    return [content isKindOfClass:NSAttributedString.class] ? content : nil;
+}
+
+// Copy only simple, bounded title images. Never mutate UIKit's original attachment.
+static NSAttributedString *LARoundTitleImages(NSAttributedString *title) {
+    NSMutableAttributedString *result=[title mutableCopy];
+    [title enumerateAttribute:NSAttachmentAttributeName inRange:NSMakeRange(0,title.length)
+                      options:0 usingBlock:^(id value, NSRange range, BOOL *stop) {
+        (void)stop;
+        if (object_getClass(value)!=NSTextAttachment.class) return;
+        NSTextAttachment *original=value;
+        UIImage *image=original.image;
+        CGSize size=image.size;
+        if (!image || image.images.count || image.CGImage==NULL || !isfinite(size.width) || !isfinite(size.height) ||
+            size.width<1 || size.height<1 || size.width>160 || size.height>160) return;
+        UIGraphicsImageRendererFormat *format=[UIGraphicsImageRendererFormat defaultFormat];
+        format.opaque=NO;
+        format.scale=MIN(3,MAX(1,image.scale));
+        UIGraphicsImageRenderer *renderer=[[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
+        UIImage *rounded=[renderer imageWithActions:^(__unused UIGraphicsImageRendererContext *context) {
+            CGRect rect=(CGRect){CGPointZero,size};
+            [[UIBezierPath bezierPathWithRoundedRect:rect cornerRadius:MIN(size.width,size.height)*0.2237] addClip];
+            [image drawInRect:rect];
+        }];
+        if (!rounded) return;
+        NSTextAttachment *copy=[NSTextAttachment new];
+        copy.image=rounded;
+        copy.bounds=original.bounds;
+        [result addAttribute:NSAttachmentAttributeName value:copy range:range];
+    }];
+    return result;
+}
+
+static NSAttributedString *LAStyledAlertText(NSAttributedString *rich, NSString *plain, BOOL heading, UIColor *ink) {
+    NSMutableParagraphStyle *paragraph=[NSMutableParagraphStyle new];
+    paragraph.lineBreakMode=NSLineBreakByWordWrapping;
+    paragraph.alignment=heading ? NSTextAlignmentCenter : NSTextAlignmentNatural;
+    if (!rich.length) paragraph.minimumLineHeight=paragraph.maximumLineHeight=heading ? 22 : 20;
+    NSDictionary *defaults=@{NSFontAttributeName:[UIFont systemFontOfSize:heading ? 17 : 15
+                                                        weight:heading ? UIFontWeightSemibold : UIFontWeightRegular],
+        NSForegroundColorAttributeName:[ink colorWithAlphaComponent:heading ? 1 : 0.70],NSParagraphStyleAttributeName:paragraph};
+    if (!rich.length) return [[NSAttributedString alloc] initWithString:plain ?: @"" attributes:defaults];
+    NSAttributedString *source=heading ? LARoundTitleImages(rich) : rich;
+    NSMutableAttributedString *styled=[source mutableCopy];
+    [source enumerateAttributesInRange:NSMakeRange(0,source.length) options:0
+                            usingBlock:^(NSDictionary *attributes, NSRange range, BOOL *stop) {
+        (void)stop;
+        for (NSAttributedStringKey key in defaults) {
+            if (!attributes[key]) [styled addAttribute:key value:defaults[key] range:range];
+        }
+    }];
+    return styled;
+}
+
+// Exact three-action Home Screen removal menu only. Match localized roles without
+// changing the underlying UIAlertAction instances, styles, or their handlers.
+static NSArray<UIAlertAction *> *LAHomeRemovalOrder(UIAlertController *alert, NSArray<UIAlertAction *> *actions) {
+    if (!gDesktop || alert.preferredStyle!=UIAlertControllerStyleAlert || actions.count!=3 || alert.textFields.count) return nil;
+    NSArray<NSArray<NSString *> *> *titles=@[
+        @[@"从主屏幕移除",@"删除 App",@"取消"], @[@"從主畫面移除",@"刪除 App",@"取消"],
+        @[@"Remove from Home Screen",@"Delete App",@"Cancel"]
+    ];
+    for (NSArray<NSString *> *roles in titles) {
+        UIAlertAction *remove=nil, *delete=nil, *cancel=nil;
+        for (UIAlertAction *action in actions) {
+            NSString *title=action.title;
+            if (!title.length) continue;
+            if ([title caseInsensitiveCompare:roles[0]]==NSOrderedSame) remove=action;
+            else if ([title caseInsensitiveCompare:roles[1]]==NSOrderedSame) delete=action;
+            else if ([title caseInsensitiveCompare:roles[2]]==NSOrderedSame) cancel=action;
+        }
+        if (remove && delete && cancel) return @[remove,delete,cancel];
+    }
+    return nil;
 }
 
 // Keep the original UITextField, delegate, targets and text. Save the original
@@ -256,20 +335,11 @@ static const CGFloat LAButtonSpacing = 10.0;
         if (state.button==button) state.button=nil;
         [button removeFromSuperview];
     }
-    NSArray<UILabel *> *textLabels=@[_heading,_body];
-    NSArray *texts=@[alert.title ?: @"",alert.message ?: @""];
-    for (NSUInteger i=0;i<textLabels.count;i++) {
-        UILabel *label=textLabels[i];
-        NSMutableParagraphStyle *p=[NSMutableParagraphStyle new];
-        p.minimumLineHeight=p.maximumLineHeight=i==0 ? 22 : 20;
-        p.lineBreakMode=NSLineBreakByWordWrapping;
-        if (i==0) p.alignment=NSTextAlignmentCenter;
-        label.numberOfLines=0;
-        label.hidden=![(NSString *)texts[i] length];
-        label.attributedText=[[NSAttributedString alloc] initWithString:texts[i] attributes:@{
-            NSFontAttributeName:[UIFont systemFontOfSize:i==0 ? 17 : 15 weight:i==0 ? UIFontWeightSemibold : UIFontWeightRegular],
-            NSForegroundColorAttributeName:[ink colorWithAlphaComponent:i==0 ? 1 : 0.70], NSParagraphStyleAttributeName:p }];
-    }
+    self.heading.numberOfLines=self.body.numberOfLines=0;
+    self.heading.attributedText=LAStyledAlertText(LAAttributedContent(alert,"attributedTitle"),alert.title,YES,ink);
+    self.body.attributedText=LAStyledAlertText(LAAttributedContent(alert,"attributedMessage"),alert.message,NO,ink);
+    self.heading.hidden=!self.heading.attributedText.length;
+    self.body.hidden=!self.body.attributedText.length;
     UIView *root=alert.viewIfLoaded;
     NSArray<UIAlertAction *> *actions=alert.actions;
     NSDictionary<NSString *,UILabel *> *labels=LANativeActionLabels(root);
@@ -278,7 +348,9 @@ static const CGFloat LAButtonSpacing = 10.0;
         if ([titles containsObject:action.title]) [duplicates addObject:action.title];
         [titles addObject:action.title];
     }
-    NSArray<UIAlertAction *> *ordered=LASystemActionOrder(actions,labels,root,
+    NSArray<UIAlertAction *> *homeRemoval=LAHomeRemovalOrder(alert,actions);
+    UIAlertAction *desktopDelete=homeRemoval ? homeRemoval[1] : nil;
+    NSArray<UIAlertAction *> *ordered=homeRemoval ?: LASystemActionOrder(actions,labels,root,
         root.effectiveUserInterfaceLayoutDirection==UIUserInterfaceLayoutDirectionRightToLeft);
     NSMutableArray *buttons=[NSMutableArray new];
     for (UIAlertAction *action in ordered) {
@@ -292,7 +364,7 @@ static const CGFloat LAButtonSpacing = 10.0;
         [button setTitle:action.title forState:UIControlStateNormal];
         button.backgroundColor=[ink colorWithAlphaComponent:0.10];
         UILabel *native=[duplicates containsObject:action.title] ? nil : labels[action.title];
-        [button setTitleColor:LASystemActionTextColor(action,native,root) forState:UIControlStateNormal];
+        [button setTitleColor:LASystemActionTextColor(action,native,root,action==desktopDelete) forState:UIControlStateNormal];
         button.layer.cornerRadius=LAButtonHeight/2;
         button.clipsToBounds=YES;
         [button addTarget:self action:@selector(choose:) forControlEvents:UIControlEventTouchUpInside];
@@ -680,6 +752,12 @@ static id LAReadObject(id object, const char *method) {
 @property(nonatomic,strong) UIView *decoration;
 @property(nonatomic,strong) UIVisualEffectView *glass;
 @property(nonatomic,strong) LAGlassPlatterChrome *chrome;
+@property(nonatomic,weak) UIView *mapViewport;
+@property(nonatomic) BOOL mapRounded;
+@property(nonatomic) BOOL mapWasClipped;
+@property(nonatomic) CGFloat originalMapRadius;
+@property(nonatomic) CGFloat appliedMapRadius;
+@property(nonatomic,copy) CALayerCornerCurve originalMapCurve;
 @property(nonatomic) BOOL backdropWasHidden;
 @property(nonatomic) BOOL dark;
 @end
@@ -739,18 +817,39 @@ static void LARestoreNativeParts(UIAlertController *alert) {
     objc_setAssociatedObject(alert,&kNativeParts,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
+    UIView *map=parts.mapViewport;
+    if (map && parts.mapRounded) {
+        if (map.layer.cornerRadius==parts.appliedMapRadius) map.layer.cornerRadius=parts.originalMapRadius;
+        if (parts.originalMapCurve && [map.layer.cornerCurve isEqualToString:kCACornerCurveContinuous])
+            map.layer.cornerCurve=parts.originalMapCurve;
+        if (map.clipsToBounds) map.clipsToBounds=parts.mapWasClipped;
+    }
     if (parts.backdrop.hidden) parts.backdrop.hidden=parts.backdropWasHidden;
     [parts.chrome detach];
     [parts.decoration removeFromSuperview];
     [CATransaction commit];
 }
 
-static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config) {
+static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView *map) {
     LANativeParts *next=LAResolveNativeParts(alert.viewIfLoaded);
+    if (map) {
+        // The hosted map must occupy its own panel, not the header or actions.
+        if (!next.group || map==next.group || map.window!=next.group.window ||
+            ![map isDescendantOfView:next.group] || [next.header isDescendantOfView:map] ||
+            [next.actions isDescendantOfView:map] || [map isDescendantOfView:next.actions] ||
+            [next.backdrop isDescendantOfView:map] || [map isDescendantOfView:next.backdrop]) return NO;
+        CGRect frame=[map convertRect:map.bounds toView:next.group];
+        CGRect actions=[next.actions convertRect:next.actions.bounds toView:next.group];
+        if (CGRectIsEmpty(actions) || CGRectIsEmpty(frame) || CGRectIsInfinite(frame) ||
+            CGRectGetWidth(frame)<120 || CGRectGetHeight(frame)<60 ||
+            !CGRectContainsRect(CGRectInset(next.group.bounds,-2,-2),frame) ||
+            CGRectGetMaxY(frame)>CGRectGetMinY(actions)+2) return NO;
+        next.mapViewport=map;
+    }
     LANativeParts *parts=objc_getAssociatedObject(alert,&kNativeParts);
     if (parts && (!next || parts.outer!=next.outer || parts.group!=next.group ||
         parts.header!=next.header || parts.actions!=next.actions || parts.backdrop!=next.backdrop ||
-        parts.decoration.superview!=next.backdrop.superview)) {
+        parts.mapViewport!=next.mapViewport || parts.decoration.superview!=next.backdrop.superview)) {
         LARestoreNativeParts(alert);
         parts=nil;
     }
@@ -763,6 +862,9 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config) {
     if (!parts) {
         parts=next;
         parts.backdropWasHidden=backdrop.hidden;
+        parts.originalMapRadius=map.layer.cornerRadius;
+        parts.originalMapCurve=map.layer.cornerCurve;
+        parts.mapWasClipped=map.clipsToBounds;
         parts.decoration=[[UIView alloc] initWithFrame:backdrop.frame];
         parts.decoration.userInteractionEnabled=NO;
         parts.decoration.accessibilityElementsHidden=YES;
@@ -786,6 +888,14 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config) {
     [parts.chrome applyToView:parts.decoration body:body radius:radius dark:dark config:config];
     BOOL attached=parts.decoration.superview==parent && parts.decoration.window==backdrop.window;
     if (attached && !backdrop.hidden) backdrop.hidden=YES;
+    if (attached && map && !parts.mapRounded) {
+        CGFloat mapRadius=MIN(16,MIN(map.bounds.size.width,map.bounds.size.height)/2);
+        parts.appliedMapRadius=mapRadius;
+        parts.mapRounded=YES;
+        if (map.layer.cornerRadius!=mapRadius) map.layer.cornerRadius=mapRadius;
+        if (![map.layer.cornerCurve isEqualToString:kCACornerCurveContinuous]) map.layer.cornerCurve=kCACornerCurveContinuous;
+        if (!map.clipsToBounds) map.clipsToBounds=YES;
+    }
     [CATransaction commit];
     if (!attached) LARestoreNativeParts(alert);
     return attached;
@@ -826,11 +936,55 @@ static BOOL LARequiresStockUI(UIAlertController *alert) {
     return NO;
 }
 
+// Recognize the native location prompt by its notification extension, never
+// by displayed text. This is only for visual decoration, not authorization.
+static BOOL LAIsLocationPrompt(UIAlertController *alert) {
+    if (!gDesktop) return NO;
+    Class controllerClass=objc_getClass("_SBAlertController");
+    Class itemClass=objc_getClass("SBUserNotificationAlert");
+    if (!controllerClass || !itemClass || ![alert isKindOfClass:controllerClass]) return NO;
+    id item=LAReadObject(alert,"alertItem");
+    if (![item isKindOfClass:itemClass]) return NO;
+    id extension=LAReadObject(item,"extensionIdentifier");
+    return [extension isKindOfClass:NSString.class] &&
+        [extension isEqualToString:@"com.apple.corelocation.CoreLocationVanillaWhenInUseAuthPromptPlugin"];
+}
+
+// Look only inside the alert's existing child-controller hierarchy. Clip the
+// single native map host in place; never move it or add a touchable view.
+static UIView *LANativeLocationViewport(UIAlertController *alert) {
+    if (alert.preferredStyle!=UIAlertControllerStyleAlert || alert.textFields.count || alert.actions.count<2) return nil;
+    UIView *root=alert.viewIfLoaded;
+    Class hostClass=objc_getClass("_SBSUICFUserNotificationContentHostViewController");
+    if (!root.window || root.window.isHidden || !hostClass) return nil;
+    id item=LAReadObject(alert,"alertItem");
+    if (!item || LASharingNotification(item)) return nil;
+    NSMutableArray<UIViewController *> *queue=[NSMutableArray arrayWithObject:alert];
+    UIView *match=nil;
+    for (NSUInteger i=0;i<queue.count;i++) {
+        UIViewController *controller=queue[i];
+        if ([controller isKindOfClass:hostClass]) {
+            UIView *view=controller.viewIfLoaded;
+            if (view && LAReadObject(controller,"userNotification")==item && !view.hidden && view!=root &&
+                view.window==root.window && [view isDescendantOfView:root]) {
+                if (match) return nil;
+                match=view;
+            }
+            continue;
+        }
+        if (queue.count+controller.childViewControllers.count>32) return nil;
+        [queue addObjectsFromArray:controller.childViewControllers];
+    }
+    return match;
+}
+
 static const char *LACommonBlockReason(UIAlertController *alert, LAConfig config) {
     if (!config.enabled) return "disabled";
     if (UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsReduceTransparencyEnabled() ||
         UIContentSizeCategoryIsAccessibilityCategory(alert.traitCollection.preferredContentSizeCategory)) return "accessibility";
     if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion>25) return "os-version";
+    // This system dialog may use native glass only; it must never enter the overlay.
+    if (LAIsLocationPrompt(alert)) return "location-native";
     if (LARequiresStockUI(alert)) return "stock-only";
     for (UIAlertAction *action in alert.actions) {
         if (LAReadObject(action,"_contentViewController")) return "custom-action";
@@ -894,7 +1048,7 @@ static void LAUseNativeRoute(UIAlertController *alert, LAPresentation *state, LA
                              BOOL permitted, const char *reason) {
     LAShowNative(alert);
     BOOL canDecorate=permitted && alert.preferredStyle==UIAlertControllerStyleAlert && alert.actions.count;
-    if (canDecorate && LAApplyNativeParts(alert,config)) {
+    if (canDecorate && LAApplyNativeParts(alert,config,nil)) {
         LAUpdateNativeCard(alert,config,NO);
         LATraceRoute(state,alert,config,"native-glass",reason);
         return;
@@ -916,6 +1070,15 @@ static LAPane *LAApplyPresentation(UIAlertController *alert, BOOL animated, BOOL
         LAConfig config=LAGetConfig();
         const char *excluded=LACommonBlockReason(alert,config);
         if (excluded) {
+            if (strcmp(excluded,"location-native")==0) {
+                LAShowNative(alert);
+                UIView *map=LANativeLocationViewport(alert);
+                if (map && LAApplyNativeParts(alert,config,map)) {
+                    LAUpdateNativeCard(alert,config,NO);
+                    LATraceRoute(state,alert,config,"native-glass",excluded);
+                    return nil;
+                }
+            }
             LAUseNativeRoute(alert,state,config,NO,excluded);
             return nil;
         }
@@ -1088,6 +1251,8 @@ static void LAContentChanged(UIAlertController *alert, SEL sel, id value) {
     IMP original=gSetTitle;
     if (sel==@selector(setMessage:)) original=gSetMessage;
     else if (sel==@selector(setPreferredAction:)) original=gSetPreferred;
+    else if (sel==sel_registerName("setAttributedTitle:")) original=gSetAttributedTitle;
+    else if (sel==sel_registerName("setAttributedMessage:")) original=gSetAttributedMessage;
     else if (sel==@selector(addAction:)) original=gAddAction;
     else if (sel==@selector(preferredContentSizeDidChangeForChildContentContainer:)) original=gContentSizeChanged;
     else if (sel==@selector(traitCollectionDidChange:)) original=gTraitsChanged;
@@ -1160,6 +1325,24 @@ __attribute__((constructor)) static void LiquidAlertInit(void) {
             for (NSUInteger i=0;i<sizeof(hooks)/sizeof(*hooks);i++) {
                 LAHook *hook=&hooks[i];
                 class_replaceMethod(hook->cls,hook->sel,hook->imp,hook->types);
+            }
+            // The rich-text setters are private and optional; absence must not
+            // prevent the public layout hooks from being installed.
+            const struct { const char *name; IMP *saved; } richHooks[]={
+                {"setAttributedTitle:",&gSetAttributedTitle}, {"setAttributedMessage:",&gSetAttributedMessage}
+            };
+            for (NSUInteger i=0;i<sizeof(richHooks)/sizeof(*richHooks);i++) {
+                SEL sel=sel_registerName(richHooks[i].name);
+                Method m=class_getInstanceMethod(alert,sel);
+                if (!m || method_getNumberOfArguments(m)!=3) continue;
+                char ret[16]={0}, arg[16]={0};
+                method_getReturnType(m,ret,sizeof(ret));
+                method_getArgumentType(m,2,arg,sizeof(arg));
+                if (ret[0]!='v' || arg[0]!='@') continue;
+                IMP imp=method_getImplementation(m);
+                if (!imp || imp==(IMP)LAContentChanged) continue;
+                *richHooks[i].saved=imp;
+                class_replaceMethod(alert,sel,(IMP)LAContentChanged,method_getTypeEncoding(m));
             }
             if (gDesktop && LAGetConfig().desktopDiagnostics) {
                 os_log_with_type(LADesktopLogger(),OS_LOG_TYPE_DEFAULT,"hooks-ready");

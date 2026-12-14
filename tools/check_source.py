@@ -268,6 +268,21 @@ def check_custom_appearance() -> None:
     print("[OK] Independent optical sliders, input capsules, UIKit button colors/order and unified master switch")
 
 
+def check_detail_and_home_removal() -> None:
+    src = (Path(ROOT) / "Sources/Tweak.m").read_text()
+    redraw = src.split("- (void)rebuildContent {", 1)[1].split("- (void)mountInputs:", 1)[0]
+    assert 'LAAttributedContent(alert,"attributedTitle")' in redraw
+    assert 'LAAttributedContent(alert,"attributedMessage")' in redraw
+    assert "[source enumerateAttributesInRange:" in src and "if (!attributes[key])" in src
+    assert "copy.bounds=original.bounds;" in src and "NSAttachmentAttributeName value:copy" in src
+    assert "return @[remove,delete,cancel];" in src
+    assert "homeRemoval ?: LASystemActionOrder" in redraw
+    color = src.split("static UIColor *LASystemActionTextColor(", 1)[1].split("static NSAttributedString *", 1)[0]
+    assert color.index("return UIColor.systemRedColor;") < color.index('LAReadObject(action,"_titleTextColor")')
+    assert redraw.count("button.backgroundColor=") == 1
+    print("[OK] Rich detail text and attachments, Home Screen removal order and destructive foreground")
+
+
 def check_native_routes() -> None:
     root = Path(ROOT)
     src = (root / "Sources/Tweak.m").read_text()
@@ -285,7 +300,15 @@ def check_native_routes() -> None:
     assert teardown.index("gDidDisappear") < teardown.index("LARestoreNativeParts(alert)")
     route = src.split("static LAPane *LAApplyPresentation(", 1)[1].split("static void LAQueueRefresh(", 1)[0]
     assert route.index("LACommonBlockReason(") < route.index("LAOverlayBlockReason(")
-    assert "LAUseNativeRoute(alert,state,config,NO,excluded)" in route
+    excluded = route.split("if (excluded) {", 1)[1].split("const char *blocked=", 1)[0]
+    assert 'strcmp(excluded,"location-native")==0' in excluded
+    assert "LAApplyNativeParts(alert,config,map)" in excluded
+    assert "LAUseNativeRoute(alert,state,config,NO,excluded)" in excluded
+    assert "return nil;" in excluded and "root.hidden=YES" not in excluded
+    assert native.index("map.window!=next.group.window") < native.index("[map convertRect:")
+    assert "if (attached && map && !parts.mapRounded)" in native
+    assert "map.layer.cornerRadius=parts.originalMapRadius;" in native
+    assert "[map removeFromSuperview]" not in src
     assert route.index("LARestoreNativeParts(alert)") < route.index("[host addSubview:pane]")
     trace = src.split("static void LATraceRoute(", 1)[1].split("static void LAShowNative(", 1)[0]
     assert "!gDesktop || !config.desktopDiagnostics" in trace
@@ -303,6 +326,7 @@ def main() -> None:
     check_alert_lifecycle()
     check_native_routes()
     check_custom_appearance()
+    check_detail_and_home_removal()
     check_plists()
     check_preferences_stub()
     check_glass_platter()
