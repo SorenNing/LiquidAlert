@@ -165,8 +165,29 @@ def check_clang_syntax() -> None:
     print(f"[OK] {checked}/{checked} dual-arch (arm64 + arm64e) clang -Wall -Wextra -Werror syntax checks passed")
 
 
+def check_alert_lifecycle() -> None:
+    with open(os.path.join(ROOT, "Sources", "Tweak.m"), encoding="utf-8") as fp:
+        src = fp.read()
+    assert "@selector(viewDidAppear:)" not in src, "Late masking can flash the stock alert"
+    assert not re.search(r"\bwindow\s+(?:addSubview|insertSubview):|\broot\.hidden\s*=", src), (
+        "Do not mount on UIWindow or hide the stock controller's root view"
+    )
+    assert "alert.presentationController.containerView" in src
+    assert "((void(*)(id,SEL,UIViewController *,BOOL,void(^)(void)))gPresent)(self,sel,target,animated,completion);" in src
+    assert "dismissViewControllerAnimated:" not in src and "handler(action)" not in src, (
+        "Selection must return to UIKit with the original action"
+    )
+    init = src.split("static void LiquidAlertInit(void)", 1)[1]
+    hooks = init.index("LAReplace(")
+    assert 'strcmp(process,"SpringBoard")==0' in init[:hooks]
+    assert 'isEqualToString:@"com.apple.springboard"' in init[:hooks]
+    assert "dispatch_once(&once" in init[:hooks]
+    print("[OK] Alert lifecycle source guards: single native present, no late overlay, native action, no SpringBoard hooks")
+
+
 def main() -> None:
     check_c99_forward_decls()
+    check_alert_lifecycle()
     check_plists()
     check_preferences_stub()
     check_metal_source()

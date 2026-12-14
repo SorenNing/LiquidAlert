@@ -1,15 +1,29 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
+#import <stdlib.h>
+#import <string.h>
 #import "LiquidAlertRuntime.h"
 #import "LiquidAlertGlassView.h"
 
 // Layout translated from bilalgursen/liquid-glass GlassDialog (MIT).
-typedef void (^LAHandler)(UIAlertAction *);
-static char kHandler, kPane, kCapture;
-static IMP gFactory, gAppear, gDisappear, gPresent;
+static char kPane, kCapture;
+static IMP gPresent, gWillAppear, gWillDisappear, gDidDisappear;
+
+// Private UIKit bridge: reject unknown ABIs instead of imitating an action callback.
+static SEL LANativeActionSelector(UIAlertController *alert) {
+    SEL selector=sel_registerName("_dismissAnimated:triggeringAction:");
+    if (![alert respondsToSelector:selector]) return NULL;
+    NSMethodSignature *signature=[alert methodSignatureForSelector:selector];
+    if (signature.numberOfArguments!=4 || strcmp(signature.methodReturnType,"v")) return NULL;
+    const char *animated=[signature getArgumentTypeAtIndex:2];
+    const char *action=[signature getArgumentTypeAtIndex:3];
+    return (animated[0]=='B' || animated[0]=='c') && action[0]=='@' ? selector : NULL;
+}
 
 @interface LAButton : UIButton
+@property(nonatomic,weak) UIAlertAction *nativeAction;
 @end
 @implementation LAButton
 - (void)setHighlighted:(BOOL)highlighted {
@@ -28,13 +42,14 @@ static IMP gFactory, gAppear, gDisappear, gPresent;
 @property(nonatomic,strong) UILabel *heading;
 @property(nonatomic,strong) UILabel *body;
 @property(nonatomic,copy) NSArray<LAButton *> *buttons;
-@property(nonatomic,strong) UIView *dim;
 @property(nonatomic) LAConfig config;
-@property(nonatomic) BOOL previousHidden;
+@property(nonatomic,weak) UIView *nativeRoot;
+@property(nonatomic,strong) CALayer *nativeMask;
+@property(nonatomic) BOOL nativeWasInteractive;
+@property(nonatomic) SEL nativeAction;
 @property(nonatomic) BOOL closing;
 - (instancetype)initWithAlert:(UIAlertController *)alert config:(LAConfig)config frame:(CGRect)frame;
 - (void)enter;
-- (void)finish:(BOOL)animated;
 - (void)choose:(LAButton *)button;
 @end
 
@@ -52,10 +67,6 @@ static const CGFloat LAButtonSpacing = 10.0;
     self.accessibilityViewIsModal=YES;
     BOOL dark=alert.traitCollection.userInterfaceStyle==UIUserInterfaceStyleDark;
     UIColor *ink=dark ? UIColor.whiteColor : [UIColor colorWithWhite:23.0/255 alpha:1];
-    _dim=[[UIView alloc] initWithFrame:self.bounds];
-    _dim.autoresizingMask=UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    _dim.backgroundColor=[UIColor colorWithWhite:0 alpha:0.30];
-    [self addSubview:_dim];
     _card=[UIView new];
     [self addSubview:_card];
     _scroll=[UIScrollView new];
@@ -91,7 +102,7 @@ static const CGFloat LAButtonSpacing = 10.0;
     NSMutableArray *buttons=[NSMutableArray new];
     for (UIAlertAction *action in ordered) {
         LAButton *button=[LAButton buttonWithType:UIButtonTypeCustom];
-        button.tag=(NSInteger)[actions indexOfObjectIdenticalTo:action];
+        button.nativeAction=action;
         button.enabled=action.enabled;
         button.alpha=action.enabled ? 1 : 0.4;
         button.titleLabel.font=[UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
@@ -174,7 +185,6 @@ static const CGFloat LAButtonSpacing = 10.0;
     fade.fromValue=@0; fade.toValue=@1; fade.duration=0.20;
     fade.timingFunction=[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
     [self.card.layer addAnimation:fade forKey:@"la.fade"];
-    [self.dim.layer addAnimation:fade forKey:@"la.dim"];
     if (UIAccessibilityIsReduceMotionEnabled()) return;
     CAKeyframeAnimation *motion=[CAKeyframeAnimation animationWithKeyPath:@"transform.scale"];
     const double points[]={0,.094,.303,.54,.752,.914,1.02,1.076,1.094,1.089,1.07,1.048,1.027,1.011,1,.993,.991,.991,.993,.995,1};
@@ -184,45 +194,18 @@ static const CGFloat LAButtonSpacing = 10.0;
     [self.card.layer addAnimation:motion forKey:@"la.scale"];
 }
 
-- (void)finish:(BOOL)animated {
-    self.userInteractionEnabled=NO;
-    self.accessibilityElementsHidden=YES;
-    if (!animated || !self.config.springMotion) { [self removeFromSuperview]; return; }
-    [CATransaction begin];
-    [CATransaction setCompletionBlock:^{ [self removeFromSuperview]; }];
-    CAMediaTimingFunction *curve=[CAMediaTimingFunction functionWithControlPoints:0.23 :1 :0.32 :1];
-    for (UIView *view in @[self.card,self.dim]) {
-        CABasicAnimation *fade=[CABasicAnimation animationWithKeyPath:@"opacity"];
-        fade.fromValue=@(view.layer.presentationLayer ? view.layer.presentationLayer.opacity : view.layer.opacity);
-        fade.toValue=@0; fade.duration=0.15; fade.timingFunction=curve;
-        view.layer.opacity=0;
-        [view.layer addAnimation:fade forKey:@"la.fadeOut"];
-    }
-    if (!UIAccessibilityIsReduceMotionEnabled()) {
-        CABasicAnimation *scale=[CABasicAnimation animationWithKeyPath:@"transform.scale"];
-        scale.fromValue=@1; scale.toValue=@0.97; scale.duration=0.15; scale.timingFunction=curve;
-        [self.card.layer addAnimation:scale forKey:@"la.scaleOut"];
-    }
-    [CATransaction commit];
-}
-
 - (void)choose:(LAButton *)button {
     UIAlertController *alert=self.alert;
-    NSArray *actions=alert.actions;
-    if (self.closing || !alert.presentingViewController || button.tag<0 || (NSUInteger)button.tag>=actions.count) return;
-    UIAlertAction *action=actions[(NSUInteger)button.tag];
-    if (!action.enabled) return;
-    id entry=objc_getAssociatedObject(action,&kHandler);
-    if (!entry) return;
+    if (self.closing || !alert.presentingViewController || alert.isBeingDismissed) return;
+    UIAlertAction *action=button.nativeAction;
+    if (!action.enabled || [alert.actions indexOfObjectIdenticalTo:action]==NSNotFound) return;
     self.closing=YES;
-    LAHandler handler=entry==NSNull.null ? nil : (LAHandler)entry;
-    [alert dismissViewControllerAnimated:YES completion:^{ if (handler) handler(action); }];
+    ((void(*)(id,SEL,BOOL,UIAlertAction *))objc_msgSend)(alert,self.nativeAction,YES,action);
 }
 
 - (BOOL)accessibilityPerformEscape {
-    NSArray<UIAlertAction *> *actions=self.alert.actions;
     for (LAButton *button in self.buttons) {
-        if (button.enabled && (NSUInteger)button.tag<actions.count && [actions[(NSUInteger)button.tag] style]==UIAlertActionStyleCancel) {
+        if (button.nativeAction.enabled && button.nativeAction.style==UIAlertActionStyleCancel) {
             [self choose:button]; return YES;
         }
     }
@@ -230,85 +213,100 @@ static const CGFloat LAButtonSpacing = 10.0;
 }
 @end
 
-static id LAMakeAction(id self, SEL sel, NSString *title, UIAlertActionStyle style, LAHandler handler) {
-    UIAlertAction *action=((id(*)(id,SEL,NSString *,UIAlertActionStyle,LAHandler))gFactory)(self,sel,title,style,handler);
-    objc_setAssociatedObject(action,&kHandler,handler ? (id)[handler copy] : NSNull.null,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    return action;
-}
-
+// Only the concrete UIKit class is eligible. Do not style alert subclasses,
+// action sheets, keyboard alerts, or accessibility modes that need stock UI.
 static BOOL LAEligible(UIAlertController *alert, LAConfig config) {
-    if (!config.enabled || !config.capsuleButtons || alert.preferredStyle!=UIAlertControllerStyleAlert || alert.textFields.count || !alert.actions.count) return NO;
-    if (UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsReduceTransparencyEnabled() || UIContentSizeCategoryIsAccessibilityCategory(alert.traitCollection.preferredContentSizeCategory)) return NO;
-    for (UIAlertAction *action in alert.actions) if (!objc_getAssociatedObject(action,&kHandler) || !action.title.length) return NO;
+    if (object_getClass(alert)!=objc_getClass("UIAlertController") || !config.enabled || !config.capsuleButtons ||
+        alert.preferredStyle!=UIAlertControllerStyleAlert || alert.textFields.count || !alert.actions.count) return NO;
+    if (UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsReduceTransparencyEnabled() ||
+        UIContentSizeCategoryIsAccessibilityCategory(alert.traitCollection.preferredContentSizeCategory)) return NO;
+    for (UIAlertAction *action in alert.actions) if (!action.title.length) return NO;
     return YES;
 }
 
 static void LAPresent(UIViewController *self, SEL sel, UIViewController *target, BOOL animated, void (^completion)(void)) {
-    if ([target isKindOfClass:[UIAlertController class]]) {
-        UIAlertController *alert=(UIAlertController *)target;
+    // Capture only the app view below the alert, never a frame containing the native dialog.
+    if (NSThread.isMainThread && object_getClass(target)==objc_getClass("UIAlertController") && !self.presentedViewController) {
         UIWindow *window=self.viewIfLoaded.window;
-        if (window && !self.presentedViewController) {
-            LAConfig config=LAGetConfig();
-            if (LAEligible(alert,config)) {
-                LiquidAlertGlassView *glass=[[LiquidAlertGlassView alloc] initWithFrame:CGRectZero config:config];
-                if ([glass captureBackdropFromWindow:window]) objc_setAssociatedObject(alert,&kCapture,glass,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
+        UIAlertController *alert=(UIAlertController *)target;
+        LAConfig config=LAGetConfig();
+        if (window && LAEligible(alert,config) && LANativeActionSelector(alert)) {
+            LiquidAlertGlassView *glass=[[LiquidAlertGlassView alloc] initWithFrame:CGRectZero config:config];
+            if ([glass captureBackdropFromWindow:window]) objc_setAssociatedObject(alert,&kCapture,glass,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
     }
+    // Always present the original controller exactly once.
     ((void(*)(id,SEL,UIViewController *,BOOL,void(^)(void)))gPresent)(self,sel,target,animated,completion);
 }
 
-static void LAAfterAppear(UIAlertController *alert, SEL sel, BOOL animated) {
-    ((void(*)(id,SEL,BOOL))gAppear)(alert,sel,animated);
-    if (objc_getAssociatedObject(alert,&kPane)) return;
+static void LAWillAppear(UIAlertController *alert, SEL sel, BOOL animated) {
+    ((void(*)(id,SEL,BOOL))gWillAppear)(alert,sel,animated);
+    if (!NSThread.isMainThread || object_getClass(alert)!=objc_getClass("UIAlertController") || objc_getAssociatedObject(alert,&kPane)) return;
     LiquidAlertGlassView *glass=objc_getAssociatedObject(alert,&kCapture);
     objc_setAssociatedObject(alert,&kCapture,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     LAConfig config=LAGetConfig();
     if (!LAEligible(alert,config)) return;
-    UIView *root=alert.view;
-    UIWindow *window=root.window;
-    if (!window || root==window || !alert.presentingViewController) return;
-    // The snapshot is optional. Never use a different window or stale geometry
-    // as the live UIKit material's background.
-    BOOL useCapture=[glass hasCaptureForWindow:window];
-    if (!useCapture) glass=[[LiquidAlertGlassView alloc] initWithFrame:CGRectZero config:config];
-    LAPane *pane=[[LAPane alloc] initWithAlert:alert config:config frame:window.bounds];
-    if (useCapture) {
-        UIImageView *base=[[UIImageView alloc] initWithImage:glass.capturedBackdrop];
-        base.frame=pane.bounds;
-        base.autoresizingMask=UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        [pane insertSubview:base atIndex:0];
-    }
-    pane.previousHidden=root.hidden;
+    SEL nativeAction=LANativeActionSelector(alert);
+    if (!nativeAction) return;
+
+    // Make a single decision before the first frame. If UIKit has not supplied
+    // a usable container, keep this presentation native; never patch it in later.
+    UIView *root=alert.viewIfLoaded;
+    UIView *container=alert.presentationController.containerView;
+    if (!root || !container || !alert.presentingViewController || root==container ||
+        [container isKindOfClass:UIWindow.class] || CGRectIsEmpty(container.bounds) || root.layer.mask) return;
+    // UIKit may insert the root after viewWillAppear. A detached root is fine;
+    // a root already attached to an unrelated hierarchy is not.
+    if (root.superview && ![root isDescendantOfView:container]) return;
+
+    if (![glass hasCaptureForWindow:container.window]) glass=[[LiquidAlertGlassView alloc] initWithFrame:CGRectZero config:config];
+    LAPane *pane=[[LAPane alloc] initWithAlert:alert config:config frame:container.bounds];
+    if (!glass || !pane) return;
     [glass applyConfig:config];
     pane.glass=glass;
-    glass.userInteractionEnabled=NO;
     [pane.card insertSubview:glass atIndex:0];
-    [window addSubview:pane];
+    pane.nativeAction=nativeAction;
+    pane.nativeRoot=root;
+    pane.nativeMask=[CALayer layer]; // Transparent mask; keep the UIKit view attached and visible to UIKit.
+    pane.nativeMask.frame=root.bounds;
+    pane.nativeWasInteractive=root.userInteractionEnabled;
+    [container addSubview:pane];
+    if (pane.superview!=container) return;
     objc_setAssociatedObject(alert,&kPane,pane,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    root.hidden=YES;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    root.layer.mask=pane.nativeMask;
+    root.userInteractionEnabled=NO;
+    [CATransaction commit];
     [pane layoutIfNeeded];
-    [glass refreshBackdropFromHostView:root];
     if (animated) [pane enter];
 }
 
-static void LABeforeDisappear(UIAlertController *alert, SEL sel, BOOL animated) {
+static void LAWillDisappear(UIAlertController *alert, SEL sel, BOOL animated) {
+    ((void(*)(id,SEL,BOOL))gWillDisappear)(alert,sel,animated);
     LAPane *pane=objc_getAssociatedObject(alert,&kPane);
-    if (pane) {
-        [pane finish:animated];
-        // Keep the stock card hidden until UIKit's dismissal has completed.
-        id<UIViewControllerTransitionCoordinator> transition=alert.transitionCoordinator;
-        UIView *root=alert.view;
-        BOOL registered=[transition animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
-            (void)context;
-            root.hidden=pane.previousHidden;
-        }];
-        if (!registered) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
-            if (!objc_getAssociatedObject(alert,&kPane)) root.hidden=pane.previousHidden;
-        });
-        objc_setAssociatedObject(alert,&kPane,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    ((void(*)(id,SEL,BOOL))gDisappear)(alert,sel,animated);
+    if (!pane) return;
+    id<UIViewControllerTransitionCoordinator> coordinator=alert.transitionCoordinator;
+    if (!animated || !coordinator) return;
+    [coordinator animateAlongsideTransition:^(__unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
+        pane.alpha=0;
+    } completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+        if (ctx.isCancelled) { pane.alpha=1; pane.closing=NO; }
+    }];
+}
+
+static void LADidDisappear(UIAlertController *alert, SEL sel, BOOL animated) {
+    ((void(*)(id,SEL,BOOL))gDidDisappear)(alert,sel,animated);
+    LAPane *pane=objc_getAssociatedObject(alert,&kPane);
+    if (!pane) return;
+    [pane removeFromSuperview];
+    UIView *root=pane.nativeRoot;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (root.layer.mask==pane.nativeMask) root.layer.mask=nil;
+    root.userInteractionEnabled=pane.nativeWasInteractive;
+    [CATransaction commit];
+    objc_setAssociatedObject(alert,&kPane,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 static IMP LAReplace(Class cls, SEL sel, IMP replacement) {
@@ -320,14 +318,25 @@ static IMP LAReplace(Class cls, SEL sel, IMP replacement) {
 }
 
 __attribute__((constructor)) static void LiquidAlertInit(void) {
+    const char *process=getprogname();
+    if (!process || strcmp(process,"SpringBoard")==0) return;
+    @autoreleasepool {
+        NSBundle *bundle=NSBundle.mainBundle;
+        if (![bundle.bundlePath.pathExtension isEqualToString:@"app"] ||
+            [bundle.bundleIdentifier isEqualToString:@"com.apple.springboard"]) return;
+    }
     static dispatch_once_t once;
     dispatch_once(&once,^{
-        Class alert=objc_getClass("UIAlertController"), action=objc_getClass("UIAlertAction");
+        Class alert=objc_getClass("UIAlertController");
         Class controller=objc_getClass("UIViewController");
-        if (!alert || !action || !controller) return;
-        gFactory=LAReplace(object_getClass(action),@selector(actionWithTitle:style:handler:),(IMP)LAMakeAction);
-        gPresent=LAReplace(controller,@selector(presentViewController:animated:completion:),(IMP)LAPresent);
-        gAppear=LAReplace(alert,@selector(viewDidAppear:),(IMP)LAAfterAppear);
-        gDisappear=LAReplace(alert,@selector(viewWillDisappear:),(IMP)LABeforeDisappear);
+        if (!alert || !controller || !class_getInstanceMethod(alert,sel_registerName("_dismissAnimated:triggeringAction:"))) return;
+        SEL appear=@selector(viewWillAppear:), leaving=@selector(viewWillDisappear:), left=@selector(viewDidDisappear:);
+        SEL present=@selector(presentViewController:animated:completion:);
+        if (!class_getInstanceMethod(alert,appear) || !class_getInstanceMethod(alert,leaving) ||
+            !class_getInstanceMethod(alert,left) || !class_getInstanceMethod(controller,present)) return;
+        gWillAppear=LAReplace(alert,appear,(IMP)LAWillAppear);
+        gWillDisappear=LAReplace(alert,leaving,(IMP)LAWillDisappear);
+        gDidDisappear=LAReplace(alert,left,(IMP)LADidDisappear);
+        gPresent=LAReplace(controller,present,(IMP)LAPresent);
     });
 }
