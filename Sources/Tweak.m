@@ -1057,6 +1057,30 @@ static os_log_t LADesktopLogger(void) {
     return log;
 }
 
+// Keep only synthetic routing data, never prompt contents or location. Disk
+// writes run on a separate serial queue and coalesce layout bursts.
+static void LARecordDesktopRoute(NSString *line) {
+    if (!line.length || [line lengthOfBytesUsingEncoding:NSUTF8StringEncoding]>=256) return;
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once,^{ queue=dispatch_queue_create("com.ning.liquidalert.desktop-diagnostics",DISPATCH_QUEUE_SERIAL); });
+    dispatch_async(queue,^{
+        static NSMutableArray<NSString *> *recent;
+        static BOOL flushPending;
+        if (!recent) recent=[NSMutableArray new];
+        if (recent.count>=24) [recent removeObjectAtIndex:0];
+        [recent addObject:line];
+        if (flushPending) return;
+        flushPending=YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25*NSEC_PER_SEC)),queue,^{
+            flushPending=NO;
+            if (!LAGetConfig().desktopDiagnostics) { [recent removeAllObjects]; return; }
+            NSString *report=[recent componentsJoinedByString:@"\n"];
+            [report writeToFile:LA_DESKTOP_DIAGNOSTICS_PATH atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        });
+    });
+}
+
 static void LATraceRoute(LAPresentation *state, UIAlertController *alert, LAConfig config,
                          const char *route, const char *reason) {
     if (!gDesktop || !config.desktopDiagnostics || !state) return;
@@ -1068,6 +1092,8 @@ static void LATraceRoute(LAPresentation *state, UIAlertController *alert, LAConf
     os_log_with_type(LADesktopLogger(),OS_LOG_TYPE_DEFAULT,
         "id=%lu class=%{public}s style=%ld route=%{public}s reason=%{public}s",
         state.traceID,object_getClassName(alert),(long)alert.preferredStyle,route,reason);
+    LARecordDesktopRoute([NSString stringWithFormat:@"id=%lu class=%s style=%ld route=%s reason=%s",
+        state.traceID,object_getClassName(alert),(long)alert.preferredStyle,route,reason]);
 }
 
 static void LAShowNative(UIAlertController *alert) {
@@ -1395,6 +1421,7 @@ __attribute__((constructor)) static void LiquidAlertInit(void) {
             }
             if (gDesktop && LAGetConfig().desktopDiagnostics) {
                 os_log_with_type(LADesktopLogger(),OS_LOG_TYPE_DEFAULT,"hooks-ready");
+                LARecordDesktopRoute(@"hooks-ready");
             }
         });
     }

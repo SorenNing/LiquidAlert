@@ -12,7 +12,7 @@
 
 ## 真机确认「移除 App」
 
-安装测试包后，在 LiquidAlert 设置打开总开关和「桌面弹窗路径诊断」，手动重载桌面。在 macOS「控制台」选已连接的 iPhone，过滤子系统 `com.ning.liquidalert` 和类别 `desktop-route`。等待 `hooks-ready` 后，长按一个 App 选「移除 App」，**只点取消，不必删除 App**。同一个 `id` 下：
+安装测试包后，在 iPhone 的 LiquidAlert 设置打开「桌面弹窗路径诊断」，复现定位授权弹窗，再回设置点「查看桌面弹窗诊断」→「复制结果」。也可复现桌面「移除 App」，**只点取消，不必删除 App**。仅在开启诊断时保留本地最近 24 条路径事件，不记录弹窗正文、授权选择或位置，不自动上传。`hooks-ready` 表示桌面钩子已安装；若复现后没有新条目，不代表弹窗已匹配。仍可选用 macOS「控制台」过滤子系统 `com.ning.liquidalert` 和类别 `desktop-route`。同一个 `id` 下：
 
 - `overlay`：挂上完整玻璃面板；`native-glass`：仅接入可逆原生底托。
 - `stock`：仍走系统界面，`reason` 说明通用面板为何未接入；若只有 `hooks-ready`，可能该弹窗未经过已挂接的 UIKit 回调。

@@ -35,6 +35,50 @@ static void LASaveAndBroadcastPrefs(NSDictionary *dict) {
     notify_post(LA_NOTIFY_CHANGED);
 }
 
+static NSString *LAReadDesktopReport(void) {
+    NSFileHandle *file=[NSFileHandle fileHandleForReadingAtPath:LA_DESKTOP_DIAGNOSTICS_PATH];
+    if (!file) return nil;
+    NSData *data=[file readDataUpToLength:LA_DESKTOP_DIAGNOSTICS_MAX_BYTES+1 error:nil];
+    [file closeFile];
+    if (!data.length || data.length>LA_DESKTOP_DIAGNOSTICS_MAX_BYTES) return nil;
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+}
+
+@interface LADesktopReportController : UIViewController
+@property(nonatomic,copy) NSString *report;
+@end
+
+@implementation LADesktopReportController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title=@"桌面弹窗诊断";
+    self.view.backgroundColor=UIColor.systemBackgroundColor;
+    UITextView *text=[[UITextView alloc] initWithFrame:CGRectZero];
+    text.editable=NO;
+    text.textColor=UIColor.labelColor;
+    text.font=self.report.length ? [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular]
+                                 : [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    text.text=self.report.length ? self.report : @"尚未读到 LiquidAlert 的诊断记录。请先开启桌面弹窗路径诊断，复现后重新打开本页。没有记录不代表弹窗已匹配。";
+    text.translatesAutoresizingMaskIntoConstraints=NO;
+    [self.view addSubview:text];
+    UILayoutGuide *safe=self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [text.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12],
+        [text.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
+        [text.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
+        [text.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-8]
+    ]];
+    if (self.report.length) self.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc]
+        initWithTitle:@"复制结果" style:UIBarButtonItemStylePlain target:self action:@selector(copyReport)];
+}
+
+- (void)copyReport {
+    if (!self.report.length) return;
+    UIPasteboard.generalPasteboard.string=self.report;
+    self.navigationItem.rightBarButtonItem.title=@"已复制";
+}
+@end
+
 @implementation LiquidAlertPrefsController
 
 - (NSArray *)specifiers {
@@ -90,6 +134,13 @@ static void LASaveAndBroadcastPrefs(NSDictionary *dict) {
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)viewDesktopDiagnostics:(PSSpecifier *)specifier {
+    (void)specifier;
+    LADesktopReportController *controller=[LADesktopReportController new];
+    controller.report=LAReadDesktopReport();
+    [self.navigationController pushViewController:controller animated:YES];
 }
 
 - (void)resetDefaults:(PSSpecifier *)specifier {

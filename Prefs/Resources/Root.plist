@@ -63,6 +63,14 @@
         </dict>
         <dict>
             <key>cell</key>
+            <string>PSButtonCell</string>
+            <key>action</key>
+            <string>viewDesktopDiagnostics:</string>
+            <key>label</key>
+            <string>查看桌面弹窗诊断</string>
+        </dict>
+        <dict>
+            <key>cell</key>
             <string>PSGroupCell</string>
             <key>label</key>
             <string>卡片外观</string>

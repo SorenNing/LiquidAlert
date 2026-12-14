@@ -330,7 +330,16 @@ def check_native_routes() -> None:
     prefs = plistlib.loads((root / "Prefs/Resources/Root.plist").read_bytes())["items"]
     assert [item["default"] for item in prefs if item.get("key") == "DesktopDiagnostics"] == [False]
     assert "#define LA_DEFAULT_DESKTOP_DIAGNOSTICS NO" in (root / "Sources/LiquidAlertConfig.h").read_text()
-    print("[OK] Structured native backdrop, reversible teardown and opt-in desktop route diagnostics")
+    assert sum(item.get("action") == "viewDesktopDiagnostics:" for item in prefs) == 1
+    reporter = src.split("static void LARecordDesktopRoute(", 1)[1].split("static void LATraceRoute(", 1)[0]
+    assert "recent.count>=24" in reporter and "LAGetConfig().desktopDiagnostics" in reporter
+    assert "dispatch_async(queue" in reporter and "atomically:YES" in reporter
+    assert "LARecordDesktopRoute([NSString stringWithFormat:" in trace
+    settings = (root / "Prefs/LiquidAlertPrefsController.m").read_text()
+    assert "readDataUpToLength:LA_DESKTOP_DIAGNOSTICS_MAX_BYTES+1" in settings
+    assert "[self.navigationController pushViewController:controller animated:YES]" in settings
+    assert settings.count("UIPasteboard.generalPasteboard.string=self.report;") == 1
+    print("[OK] Structured native backdrop, reversible teardown and opt-in on-device route diagnostics")
 
 
 def main() -> None:

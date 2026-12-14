@@ -23,6 +23,8 @@
 #define LA_DEFAULT_GLASS_GAIN      1.0f
 #define LA_MAX_GLASS_GAIN          3.0f
 
+#define LA_DESKTOP_DIAGNOSTICS_PATH @"/var/mobile/Library/Accessibility/com.ning.liquidalert.desktop-routes.txt"
+#define LA_DESKTOP_DIAGNOSTICS_MAX_BYTES (24 * 256)
 #define LA_KEY_DESKTOP_DIAGNOSTICS @"DesktopDiagnostics"
 #define LA_DEFAULT_DESKTOP_DIAGNOSTICS NO
 
