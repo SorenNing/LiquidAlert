@@ -4,12 +4,14 @@
 #import <objc/message.h>
 #import <stdlib.h>
 #import <string.h>
+#import <unistd.h>
+#import <math.h>
 #import "LiquidAlertRuntime.h"
 #import "LiquidAlertGlassView.h"
 
 // Layout translated from bilalgursen/liquid-glass GlassDialog (MIT).
-static char kPane, kCapture;
-static IMP gPresent, gWillAppear, gWillDisappear, gDidDisappear;
+static char kPane, kCapture, kNativeStyle;
+static IMP gPresent, gWillAppear, gWillDisappear, gDidDisappear, gAppLayout, gDesktopLayout;
 
 // Private UIKit bridge: reject unknown ABIs instead of imitating an action callback.
 static SEL LANativeActionSelector(UIAlertController *alert) {
@@ -213,15 +215,176 @@ static const CGFloat LAButtonSpacing = 10.0;
 }
 @end
 
-// Only the concrete UIKit class is eligible. Do not style alert subclasses,
-// action sheets, keyboard alerts, or accessibility modes that need stock UI.
-static BOOL LAEligible(UIAlertController *alert, LAConfig config) {
-    if (object_getClass(alert)!=objc_getClass("UIAlertController") || !config.enabled || !config.capsuleButtons ||
-        alert.preferredStyle!=UIAlertControllerStyleAlert || alert.textFields.count || !alert.actions.count) return NO;
+// A system UI class may be private; do not treat arbitrary App-defined subclasses as native.
+static BOOL LAUIKitClass(Class cls) {
+    const char *image=class_getImageName(cls);
+    return image && (strstr(image,"/UIKitCore.framework/") || strstr(image,"/UIKit.framework/"));
+}
+
+static BOOL LAAppAlertAllowed(UIAlertController *alert) {
+    Class base=objc_getClass("UIAlertController");
+    Class actual=object_getClass(alert);
+    return base && actual && [alert isKindOfClass:base] && (actual==base || LAUIKitClass(actual));
+}
+
+static BOOL LACommonEligible(UIAlertController *alert, LAConfig config) {
+    if (!config.enabled || alert.preferredStyle!=UIAlertControllerStyleAlert || !alert.actions.count) return NO;
     if (UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsReduceTransparencyEnabled() ||
         UIContentSizeCategoryIsAccessibilityCategory(alert.traitCollection.preferredContentSizeCategory)) return NO;
     for (UIAlertAction *action in alert.actions) if (!action.title.length) return NO;
     return YES;
+}
+
+static BOOL LAOverlayEligible(UIAlertController *alert, LAConfig config) {
+    return object_getClass(alert)==objc_getClass("UIAlertController") && config.capsuleButtons &&
+        !alert.textFields.count && LACommonEligible(alert,config);
+}
+
+@interface LANativeCardStyle : NSObject
+@property(nonatomic,weak) UIVisualEffectView *surface;
+@property(nonatomic,strong) UIVisualEffect *originalEffect;
+@property(nonatomic,strong) UIVisualEffect *appliedEffect;
+@property(nonatomic) BOOL dark;
+@property(nonatomic) CGFloat radius;
+@property(nonatomic) CGFloat appliedRadius;
+@property(nonatomic) CGFloat borderWidth;
+@property(nonatomic,strong) UIColor *borderColor;
+@property(nonatomic,strong) UIColor *appliedBorderColor;
+@property(nonatomic) BOOL busy;
+@end
+@implementation LANativeCardStyle
+@end
+
+static UIVisualEffectView *LAFindNativeCard(UIView *root) {
+    UIWindow *window=root.window;
+    if (!window || root==window || root.hidden || root.alpha<=0.01 || CGRectIsEmpty(root.bounds)) return nil;
+    NSMutableArray<UIView *> *queue=[NSMutableArray arrayWithObject:root];
+    UIVisualEffectView *candidate=nil;
+    for (NSUInteger i=0;i<queue.count;i++) {
+        UIView *view=queue[i];
+        if (view.hidden || view.alpha<=0.01) continue;
+        if ([view isKindOfClass:UIVisualEffectView.class]) {
+            UIVisualEffectView *effect=(UIVisualEffectView *)view;
+            CGRect frame=[effect convertRect:effect.bounds toView:window];
+            CGFloat width=CGRectGetWidth(frame), height=CGRectGetHeight(frame);
+            if ([effect.effect isKindOfClass:UIBlurEffect.class] && width>=218 && width<=440 && height>=66 &&
+                height<CGRectGetHeight(window.bounds)*0.85 &&
+                fabs(CGRectGetMidX(frame)-CGRectGetMidX(window.bounds))<=16 &&
+                fabs(CGRectGetMidY(frame)-CGRectGetMidY(window.bounds))<=72) {
+                if (candidate) return nil; // Ambiguous hierarchy: leave UIKit alone.
+                candidate=effect;
+            }
+            continue; // Do not traverse internal backdrop/vibrancy layers.
+        }
+        if (queue.count+view.subviews.count>160) return nil;
+        [queue addObjectsFromArray:view.subviews];
+    }
+    return candidate;
+}
+
+static void LARestoreNativeCard(LANativeCardStyle *style) {
+    UIVisualEffectView *view=style.surface;
+    if (!view) return;
+    style.busy=YES;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (style.appliedEffect && view.effect==style.appliedEffect) view.effect=style.originalEffect;
+    if (view.layer.cornerRadius==style.appliedRadius) view.layer.cornerRadius=style.radius;
+    if (view.layer.borderWidth==0.80) view.layer.borderWidth=style.borderWidth;
+    CGColorRef current=view.layer.borderColor;
+    if (current && style.appliedBorderColor && CGColorEqualToColor(current,style.appliedBorderColor.CGColor)) {
+        view.layer.borderColor=style.borderColor.CGColor;
+    }
+    [CATransaction commit];
+    style.busy=NO;
+}
+
+// A native card receives only material and border changes: no added views,
+// window capture, text-field reparenting, action interception or dismissal.
+static void LAUpdateNativeCard(UIAlertController *alert, LAConfig config, BOOL permitted) {
+    LANativeCardStyle *style=objc_getAssociatedObject(alert,&kNativeStyle);
+    if (style.busy) return;
+    UIVisualEffectView *view=permitted ? LAFindNativeCard(alert.viewIfLoaded) : nil;
+    if (style && style.surface!=view) {
+        LARestoreNativeCard(style);
+        objc_setAssociatedObject(alert,&kNativeStyle,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        style=nil;
+    }
+    if (!view) return;
+    BOOL dark=alert.traitCollection.userInterfaceStyle==UIUserInterfaceStyleDark;
+    CGFloat radius=MIN(config.cornerRadius,MIN(view.bounds.size.width,view.bounds.size.height)/2.0);
+    if (!style) {
+        style=[LANativeCardStyle new];
+        style.surface=view;
+        style.radius=view.layer.cornerRadius;
+        style.borderWidth=view.layer.borderWidth;
+        CGColorRef color=view.layer.borderColor;
+        if (color) style.borderColor=[UIColor colorWithCGColor:color];
+        objc_setAssociatedObject(alert,&kNativeStyle,style,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    UIVisualEffect *current=view.effect;
+    BOOL ownsEffect=style.appliedEffect && current==style.appliedEffect;
+    BOOL changeEffect=!ownsEffect || style.dark!=dark;
+    if (!ownsEffect) style.originalEffect=current;
+    CGColorRef currentBorder=view.layer.borderColor;
+    BOOL ownsBorder=currentBorder && style.appliedBorderColor && CGColorEqualToColor(currentBorder,style.appliedBorderColor.CGColor);
+    if (!changeEffect && ownsBorder && view.layer.cornerRadius==radius && view.layer.borderWidth==0.80) return;
+    if (view.layer.cornerRadius!=style.appliedRadius) style.radius=view.layer.cornerRadius;
+    if (view.layer.borderWidth!=0.80) style.borderWidth=view.layer.borderWidth;
+    if (!ownsBorder) style.borderColor=currentBorder ? [UIColor colorWithCGColor:currentBorder] : nil;
+    style.busy=YES;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (changeEffect) {
+        style.dark=dark;
+        view.effect=[UIBlurEffect effectWithStyle:dark ? UIBlurEffectStyleSystemUltraThinMaterialDark : UIBlurEffectStyleSystemUltraThinMaterialLight];
+        style.appliedEffect=view.effect; // UIVisualEffectView copies on assignment.
+    }
+    style.appliedRadius=radius;
+    style.appliedBorderColor=[UIColor colorWithWhite:dark ? 1 : 0 alpha:dark ? 0.38 : 0.16];
+    view.layer.cornerRadius=radius;
+    view.layer.borderWidth=0.80;
+    view.layer.borderColor=style.appliedBorderColor.CGColor;
+    [CATransaction commit];
+    style.busy=NO;
+}
+
+// First desktop pass: only notifications originating inside SpringBoard.
+// Unknown/remote sources and other alert items are never decorated.
+static BOOL LADesktopAlertAllowed(UIAlertController *alert) {
+    Class controller=objc_getClass("_SBAlertController");
+    Class itemClass=objc_getClass("SBUserNotificationAlert");
+    if (!controller || !itemClass || object_getClass(alert)!=controller ||
+        ![alert isKindOfClass:UIAlertController.class]) return NO;
+    SEL selector=sel_registerName("alertItem");
+    if (![alert respondsToSelector:selector]) return NO;
+    NSMethodSignature *sig=[alert methodSignatureForSelector:selector];
+    if (sig.numberOfArguments!=2 || sig.methodReturnType[0]!='@') return NO;
+    id item=((id(*)(id,SEL))objc_msgSend)(alert,selector);
+    if (object_getClass(item)!=itemClass) return NO;
+    Ivar field=class_getInstanceVariable(itemClass,"_originatingPID");
+    if (!field || strcmp(ivar_getTypeEncoding(field),@encode(pid_t))!=0) return NO;
+    ptrdiff_t offset=ivar_getOffset(field);
+    if (offset<0 || (size_t)offset+sizeof(pid_t)>class_getInstanceSize(itemClass)) return NO;
+    pid_t origin=0;
+    memcpy(&origin,(const char *)(__bridge const void *)item+offset,sizeof(origin));
+    return origin>0 && origin==getpid();
+}
+
+static void LAAppDidLayout(UIAlertController *alert, SEL sel) {
+    ((void(*)(id,SEL))gAppLayout)(alert,sel);
+    if (!NSThread.isMainThread || !LAAppAlertAllowed(alert) || objc_getAssociatedObject(alert,&kPane)) return;
+    LAConfig config=LAGetConfig();
+    BOOL permitted=alert.presentingViewController && LACommonEligible(alert,config);
+    LAUpdateNativeCard(alert,config,permitted);
+}
+
+static void LADesktopDidLayout(UIAlertController *alert, SEL sel) {
+    ((void(*)(id,SEL))gDesktopLayout)(alert,sel);
+    if (!NSThread.isMainThread) return;
+    LAConfig config=LAGetConfig();
+    BOOL permitted=config.desktopAppearance && LADesktopAlertAllowed(alert) && !alert.textFields.count && LACommonEligible(alert,config);
+    LAUpdateNativeCard(alert,config,permitted);
 }
 
 static void LAPresent(UIViewController *self, SEL sel, UIViewController *target, BOOL animated, void (^completion)(void)) {
@@ -230,7 +393,7 @@ static void LAPresent(UIViewController *self, SEL sel, UIViewController *target,
         UIWindow *window=self.viewIfLoaded.window;
         UIAlertController *alert=(UIAlertController *)target;
         LAConfig config=LAGetConfig();
-        if (window && LAEligible(alert,config) && LANativeActionSelector(alert)) {
+        if (window && LAOverlayEligible(alert,config) && LANativeActionSelector(alert)) {
             LiquidAlertGlassView *glass=[[LiquidAlertGlassView alloc] initWithFrame:CGRectZero config:config];
             if ([glass captureBackdropFromWindow:window]) objc_setAssociatedObject(alert,&kCapture,glass,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
@@ -245,7 +408,7 @@ static void LAWillAppear(UIAlertController *alert, SEL sel, BOOL animated) {
     LiquidAlertGlassView *glass=objc_getAssociatedObject(alert,&kCapture);
     objc_setAssociatedObject(alert,&kCapture,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     LAConfig config=LAGetConfig();
-    if (!LAEligible(alert,config)) return;
+    if (!LAOverlayEligible(alert,config)) return;
     SEL nativeAction=LANativeActionSelector(alert);
     if (!nativeAction) return;
 
@@ -266,6 +429,7 @@ static void LAWillAppear(UIAlertController *alert, SEL sel, BOOL animated) {
     pane.glass=glass;
     [pane.card insertSubview:glass atIndex:0];
     pane.nativeAction=nativeAction;
+    LAUpdateNativeCard(alert,config,NO);
     pane.nativeRoot=root;
     pane.nativeMask=[CALayer layer]; // Transparent mask; keep the UIKit view attached and visible to UIKit.
     pane.nativeMask.frame=root.bounds;
@@ -297,6 +461,7 @@ static void LAWillDisappear(UIAlertController *alert, SEL sel, BOOL animated) {
 
 static void LADidDisappear(UIAlertController *alert, SEL sel, BOOL animated) {
     ((void(*)(id,SEL,BOOL))gDidDisappear)(alert,sel,animated);
+    LAUpdateNativeCard(alert,(LAConfig){0},NO);
     LAPane *pane=objc_getAssociatedObject(alert,&kPane);
     if (!pane) return;
     [pane removeFromSuperview];
@@ -313,23 +478,47 @@ static IMP LAReplace(Class cls, SEL sel, IMP replacement) {
     Method m=class_getInstanceMethod(cls,sel);
     if (!m) return NULL;
     IMP original=method_getImplementation(m);
+    if (original==replacement) return NULL;
     class_replaceMethod(cls,sel,replacement,method_getTypeEncoding(m));
     return original;
 }
 
 __attribute__((constructor)) static void LiquidAlertInit(void) {
     const char *process=getprogname();
-    if (!process || strcmp(process,"SpringBoard")==0) return;
+    if (!process) return;
+    BOOL desktop=strcmp(process,"SpringBoard")==0;
     @autoreleasepool {
         NSBundle *bundle=NSBundle.mainBundle;
-        if (![bundle.bundlePath.pathExtension isEqualToString:@"app"] ||
-            [bundle.bundleIdentifier isEqualToString:@"com.apple.springboard"]) return;
+        BOOL desktopBundle=[bundle.bundleIdentifier isEqualToString:@"com.apple.springboard"];
+        if (desktop!=desktopBundle || ![bundle.bundlePath.pathExtension isEqualToString:@"app"]) return;
     }
     static dispatch_once_t once;
     dispatch_once(&once,^{
         Class alert=objc_getClass("UIAlertController");
+        if (!alert) return;
+        SEL layout=@selector(viewDidLayoutSubviews);
+        if (desktop) {
+            // Default off: don't even install a desktop hook without a saved opt-in.
+            @autoreleasepool {
+                NSDictionary *prefs=[NSDictionary dictionaryWithContentsOfFile:LA_SNAPSHOT_PATH];
+                NSNumber *optIn=prefs[LA_KEY_DESKTOP_APPEARANCE];
+                if (![optIn isKindOfClass:NSNumber.class] || !optIn.boolValue) return;
+                LAConfig config=LAGetConfig();
+                if (!config.enabled || !config.desktopAppearance) return;
+            }
+            Class sb=objc_getClass("_SBAlertController");
+            if (!sb || !objc_getClass("SBUserNotificationAlert")) return;
+            BOOL descends=NO;
+            for (Class c=class_getSuperclass(sb); c; c=class_getSuperclass(c)) {
+                if (c==alert) { descends=YES; break; }
+            }
+            if (!descends || !class_getInstanceMethod(sb,layout)) return;
+            gDesktopLayout=LAReplace(sb,layout,(IMP)LADesktopDidLayout);
+            return; // Never install the App presentation/dismissal hooks here.
+        }
+        if (class_getInstanceMethod(alert,layout)) gAppLayout=LAReplace(alert,layout,(IMP)LAAppDidLayout);
         Class controller=objc_getClass("UIViewController");
-        if (!alert || !controller || !class_getInstanceMethod(alert,sel_registerName("_dismissAnimated:triggeringAction:"))) return;
+        if (!controller) return;
         SEL appear=@selector(viewWillAppear:), leaving=@selector(viewWillDisappear:), left=@selector(viewDidDisappear:);
         SEL present=@selector(presentViewController:animated:completion:);
         if (!class_getInstanceMethod(alert,appear) || !class_getInstanceMethod(alert,leaving) ||

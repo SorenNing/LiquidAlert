@@ -182,7 +182,26 @@ def check_alert_lifecycle() -> None:
     assert 'strcmp(process,"SpringBoard")==0' in init[:hooks]
     assert 'isEqualToString:@"com.apple.springboard"' in init[:hooks]
     assert "dispatch_once(&once" in init[:hooks]
-    print("[OK] Alert lifecycle source guards: single native present, no late overlay, native action, no SpringBoard hooks")
+    desktop = init.split("if (desktop) {", 1)[1].split("gAppLayout=", 1)[0]
+    assert desktop.count("LAReplace(") == 1 and "LAReplace(sb,layout,(IMP)LADesktopDidLayout)" in desktop
+    assert 'objc_getClass("_SBAlertController")' in desktop and "return; // Never install" in desktop
+    assert "!config.desktopAppearance" in desktop.split("LAReplace(", 1)[0]
+    desktop_layout = src.split("static void LADesktopDidLayout(", 1)[1].split("static void LAPresent(", 1)[0]
+    assert "gDesktopLayout)(alert,sel);" in desktop_layout and "config.desktopAppearance && LADesktopAlertAllowed(alert)" in desktop_layout
+    assert not re.search(r"captureBackdrop|nativeMask|addSubview|kPane|LANativeActionSelector", desktop_layout)
+    allow = src.split("static BOOL LADesktopAlertAllowed(", 1)[1].split("static void LAAppDidLayout(", 1)[0]
+    for required in ('object_getClass(alert)!=controller', 'object_getClass(item)!=itemClass',
+                     'strcmp(ivar_getTypeEncoding(field),@encode(pid_t))', 'origin>0 && origin==getpid()'):
+        assert required in allow, f"Missing desktop allowlist guard: {required}"
+    assert "candidate) return nil" in src, "Ambiguous native card must be left alone"
+    assert "!alert.textFields.count && LACommonEligible(alert,config)" in src, "No overlay for native inputs"
+    with open(os.path.join(ROOT, "Prefs", "Resources", "Root.plist"), "rb") as fp:
+        items = plistlib.load(fp)["items"]
+    assert [i["default"] for i in items if i.get("key") == "DesktopAppearance"] == [False]
+    assert sum(i.get("action") == "previewInput:" for i in items) == 1
+    with open(os.path.join(ROOT, "Sources", "LiquidAlertConfig.h"), encoding="utf-8") as fp:
+        assert re.search(r"^#define LA_DEFAULT_DESKTOP_APPEARANCE NO$", fp.read(), re.M)
+    print("[OK] Alert lifecycle: native presentation preserved, desktop opt-in and isolated, input fallback guarded")
 
 
 def main() -> None:

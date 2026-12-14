@@ -32,8 +32,12 @@
 #define LA_DEFAULT_CORNER_RADIUS    34.0f
 #define LA_DEFAULT_DIM_ALPHA        0.30f
 
+#define LA_KEY_DESKTOP_APPEARANCE @"DesktopAppearance"
+#define LA_DEFAULT_DESKTOP_APPEARANCE NO
+
 typedef struct {
     BOOL enabled;
+    BOOL desktopAppearance;
     BOOL springMotion;
     BOOL capsuleButtons;
     BOOL destructiveFill;

@@ -81,10 +81,22 @@ static void LASaveAndBroadcastPrefs(NSDictionary *dict) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+- (void)previewInput:(PSSpecifier *)specifier {
+    (void)specifier;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"输入框预览"
+                                                                   message:@"保留系统键盘与原生输入。"
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) { field.placeholder=@"示例文字"; }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 - (void)resetDefaults:(PSSpecifier *)specifier {
     (void)specifier;
     NSDictionary *defaults = @{
         LA_KEY_ENABLED: @(LA_DEFAULT_ENABLED),
+        LA_KEY_DESKTOP_APPEARANCE: @(LA_DEFAULT_DESKTOP_APPEARANCE),
         LA_KEY_SPRING_MOTION: @(LA_DEFAULT_SPRING_MOTION),
         LA_KEY_CAPSULE_BUTTONS: @(LA_DEFAULT_CAPSULE_BUTTONS),
         LA_KEY_DESTRUCTIVE_FILL: @(LA_DEFAULT_DESTRUCTIVE_FILL),

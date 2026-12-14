@@ -10,7 +10,7 @@
             <key>label</key>
             <string>总开关</string>
             <key>footerText</key>
-            <string>仅作用于系统居中弹窗（UIAlertController Alert），不影响底部菜单与气泡；修改后实时生效。</string>
+            <string>作用于可识别的原生居中弹窗。不影响底部菜单与 App 自绘弹窗。桌面实验样式默认关闭；开启后需手动重载桌面才会生效。</string>
         </dict>
         <dict>
             <key>cell</key>
@@ -61,6 +61,18 @@
             <string>过冲弹簧弹出动效</string>
         </dict>
 
+        <dict>
+            <key>cell</key>
+            <string>PSSwitchCell</string>
+            <key>default</key>
+            <false/>
+            <key>defaults</key>
+            <string>com.ning.liquidalert</string>
+            <key>key</key>
+            <string>DesktopAppearance</string>
+            <key>label</key>
+            <string>桌面弹窗外观（实验）</string>
+        </dict>
         <dict>
             <key>cell</key>
             <string>PSGroupCell</string>
@@ -155,6 +167,14 @@
             <string>previewAlert:</string>
             <key>label</key>
             <string>预览液态玻璃弹窗</string>
+        </dict>
+        <dict>
+            <key>cell</key>
+            <string>PSButtonCell</string>
+            <key>action</key>
+            <string>previewInput:</string>
+            <key>label</key>
+            <string>预览带输入框的弹窗</string>
         </dict>
         <dict>
             <key>cell</key>

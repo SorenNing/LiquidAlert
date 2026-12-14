@@ -8,6 +8,7 @@
         <array>
             <string>com.apple.UIKit</string>
             <string>com.apple.Preferences</string>
+            <string>com.apple.springboard</string>
         </array>
     </dict>
 </dict>
