@@ -271,11 +271,19 @@ def check_custom_appearance() -> None:
 def check_detail_and_home_removal() -> None:
     src = (Path(ROOT) / "Sources/Tweak.m").read_text()
     redraw = src.split("- (void)rebuildContent {", 1)[1].split("- (void)mountInputs:", 1)[0]
-    assert 'LAAttributedContent(alert,"attributedTitle")' in redraw
-    assert 'LAAttributedContent(alert,"attributedMessage")' in redraw
+    assert 'LAAttributedContent(alert,YES)' in redraw and 'LAAttributedContent(alert,NO)' in redraw
+    getter = src.split("static NSAttributedString *LAAttributedContent(", 1)[1].split("static NSAttributedString *LARoundTitleImages(", 1)[0]
+    assert getter.index('"_attributedTitle"') < getter.index('"attributedTitle"')
+    assert getter.index('"_attributedMessage"') < getter.index('"attributedMessage"')
+    assert '"_setAttributedTitle:",&gSetPrivateAttributedTitle' in src
+    assert '"_setAttributedMessage:",&gSetPrivateAttributedMessage' in src
+    assert 'return "unreadable-content";' in src
     assert "[source enumerateAttributesInRange:" in src and "if (!attributes[key])" in src
     assert "copy.bounds=original.bounds;" in src and "NSAttachmentAttributeName value:copy" in src
-    assert "return @[remove,delete,cancel];" in src
+    order = src.split("static NSArray<UIAlertAction *> *LAHomeRemovalOrder(", 1)[1].split("// Keep the original UITextField", 1)[0]
+    assert "return @[remove,delete,cancel];" in order
+    assert "LAHomeActionKey(action.title)" in order and "preferredStyle" not in order
+    assert '"home-removal-order" : "mounted"' in src
     assert "homeRemoval ?: LASystemActionOrder" in redraw
     color = src.split("static UIColor *LASystemActionTextColor(", 1)[1].split("static NSAttributedString *", 1)[0]
     assert color.index("return UIColor.systemRedColor;") < color.index('LAReadObject(action,"_titleTextColor")')
@@ -302,7 +310,11 @@ def check_native_routes() -> None:
     assert route.index("LACommonBlockReason(") < route.index("LAOverlayBlockReason(")
     excluded = route.split("if (excluded) {", 1)[1].split("const char *blocked=", 1)[0]
     assert 'strcmp(excluded,"location-native")==0' in excluded
-    assert "LAApplyNativeParts(alert,config,map)" in excluded
+    assert "LAApplyNativeParts(alert,config,map,&failure)" in excluded
+    assert 'excluded=failure;' in excluded
+    for reason in ('location-host-unmatched', 'location-group-unmatched', 'location-header-unmatched',
+                   'location-backdrop-unsuitable', 'location-map-geometry', 'location-decoration-unattached'):
+        assert f'"{reason}"' in src
     assert "LAUseNativeRoute(alert,state,config,NO,excluded)" in excluded
     assert "return nil;" in excluded and "root.hidden=YES" not in excluded
     assert native.index("map.window!=next.group.window") < native.index("[map convertRect:")

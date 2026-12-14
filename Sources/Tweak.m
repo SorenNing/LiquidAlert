@@ -17,6 +17,7 @@ static char kPane, kNativeStyle, kNativeParts, kPresentation, kAction;
 static IMP gDidLoad, gWillAppear, gDidAppear, gWillDisappear, gDidDisappear, gDidLayout;
 static IMP gContentSizeChanged, gTraitsChanged, gAddAction, gAddField, gSetTitle, gSetMessage, gSetPreferred;
 static IMP gActionFactory, gSetEnabled, gSetAttributedTitle, gSetAttributedMessage;
+static IMP gSetPrivateAttributedTitle, gSetPrivateAttributedMessage;
 static BOOL gDesktop;
 
 static id LAReadObject(id object, const char *method);
@@ -133,8 +134,11 @@ static UIColor *LASystemActionTextColor(UIAlertAction *action, UILabel *native, 
     return root.tintColor ?: UIColor.systemBlueColor;
 }
 
-static NSAttributedString *LAAttributedContent(UIAlertController *alert, const char *getter) {
-    id content=LAReadObject(alert,getter);
+static NSAttributedString *LAAttributedContent(UIAlertController *alert, BOOL heading) {
+    // UIKit's private accessors used by apps with native rich alerts come first.
+    id content=LAReadObject(alert,heading ? "_attributedTitle" : "_attributedMessage");
+    if (![content isKindOfClass:NSAttributedString.class] || ![content length])
+        content=LAReadObject(alert,heading ? "attributedTitle" : "attributedMessage");
     return [content isKindOfClass:NSAttributedString.class] ? content : nil;
 }
 
@@ -189,22 +193,33 @@ static NSAttributedString *LAStyledAlertText(NSAttributedString *rich, NSString 
     return styled;
 }
 
-// Exact three-action Home Screen removal menu only. Match localized roles without
-// changing the underlying UIAlertAction instances, styles, or their handlers.
+static NSString *LAHomeActionKey(NSString *title) {
+    static NSCharacterSet *ignored;
+    static dispatch_once_t once;
+    dispatch_once(&once,^{
+        NSMutableCharacterSet *set=[NSCharacterSet.whitespaceAndNewlineCharacterSet mutableCopy];
+        // Drop invisible formatting that differs across iOS localizations.
+        [set addCharactersInString:@"\u061c\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2066\u2067\u2068\u2069\ufeff"];
+        ignored=[set copy];
+    });
+    return [[[title componentsSeparatedByCharactersInSet:ignored] componentsJoinedByString:@""] lowercaseString];
+}
+
+// Exact three-action Home Screen removal menu only. UIKit can present either
+// alert style. Never change action identity, style, enablement, or handlers.
 static NSArray<UIAlertAction *> *LAHomeRemovalOrder(UIAlertController *alert, NSArray<UIAlertAction *> *actions) {
-    if (!gDesktop || alert.preferredStyle!=UIAlertControllerStyleAlert || actions.count!=3 || alert.textFields.count) return nil;
+    if (!gDesktop || actions.count!=3 || alert.textFields.count) return nil;
     NSArray<NSArray<NSString *> *> *titles=@[
-        @[@"从主屏幕移除",@"删除 App",@"取消"], @[@"從主畫面移除",@"刪除 App",@"取消"],
-        @[@"Remove from Home Screen",@"Delete App",@"Cancel"]
+        @[@"从主屏幕移除",@"删除app",@"取消"], @[@"從主畫面移除",@"刪除app",@"取消"],
+        @[@"removefromhomescreen",@"deleteapp",@"cancel"]
     ];
     for (NSArray<NSString *> *roles in titles) {
         UIAlertAction *remove=nil, *delete=nil, *cancel=nil;
         for (UIAlertAction *action in actions) {
-            NSString *title=action.title;
-            if (!title.length) continue;
-            if ([title caseInsensitiveCompare:roles[0]]==NSOrderedSame) remove=action;
-            else if ([title caseInsensitiveCompare:roles[1]]==NSOrderedSame) delete=action;
-            else if ([title caseInsensitiveCompare:roles[2]]==NSOrderedSame) cancel=action;
+            NSString *key=LAHomeActionKey(action.title);
+            if ([key isEqualToString:roles[0]]) remove=action;
+            else if ([key isEqualToString:roles[1]]) delete=action;
+            else if ([key isEqualToString:roles[2]]) cancel=action;
         }
         if (remove && delete && cancel) return @[remove,delete,cancel];
     }
@@ -274,6 +289,7 @@ static NSArray<LAFieldPlacement *> *LAInputPlacements(UIAlertController *alert, 
 @property(nonatomic) CGFloat rootAlpha;
 @property(nonatomic) BOOL suppressed;
 @property(nonatomic) BOOL actionSheet;
+@property(nonatomic) BOOL homeRemovalOrder;
 @property(nonatomic) BOOL closing;
 @property(nonatomic,copy) NSArray<LAFieldPlacement *> *inputs;
 @property(nonatomic) CGRect keyboardScreenFrame;
@@ -336,8 +352,8 @@ static const CGFloat LAButtonSpacing = 10.0;
         [button removeFromSuperview];
     }
     self.heading.numberOfLines=self.body.numberOfLines=0;
-    self.heading.attributedText=LAStyledAlertText(LAAttributedContent(alert,"attributedTitle"),alert.title,YES,ink);
-    self.body.attributedText=LAStyledAlertText(LAAttributedContent(alert,"attributedMessage"),alert.message,NO,ink);
+    self.heading.attributedText=LAStyledAlertText(LAAttributedContent(alert,YES),alert.title,YES,ink);
+    self.body.attributedText=LAStyledAlertText(LAAttributedContent(alert,NO),alert.message,NO,ink);
     self.heading.hidden=!self.heading.attributedText.length;
     self.body.hidden=!self.body.attributedText.length;
     UIView *root=alert.viewIfLoaded;
@@ -349,6 +365,7 @@ static const CGFloat LAButtonSpacing = 10.0;
         [titles addObject:action.title];
     }
     NSArray<UIAlertAction *> *homeRemoval=LAHomeRemovalOrder(alert,actions);
+    self.homeRemovalOrder=homeRemoval!=nil;
     UIAlertAction *desktopDelete=homeRemoval ? homeRemoval[1] : nil;
     NSArray<UIAlertAction *> *ordered=homeRemoval ?: LASystemActionOrder(actions,labels,root,
         root.effectiveUserInterfaceLayoutDirection==UIUserInterfaceLayoutDirectionRightToLeft);
@@ -780,17 +797,23 @@ static UIView *LAFindUniqueView(UIView *root, Class cls) {
     return match;
 }
 
-static LANativeParts *LAResolveNativeParts(UIView *root) {
+static LANativeParts *LAResolveNativeParts(UIView *root, const char **failure) {
+    if (failure) *failure="location-root-unavailable";
     if (!root.window || root.hidden || root.alpha<=0.01) return nil;
+    if (failure) *failure="location-group-unmatched";
     UIView *group=LAFindUniqueView(root,objc_getClass("_UIAlertControllerInterfaceActionGroupView"));
     UIView *outer=group.superview;
     if (!outer || ![group isDescendantOfView:root] || outer.window!=root.window) return nil;
+    if (failure) *failure="location-header-unmatched";
     UIView *header=LAFindUniqueView(group,objc_getClass("_UIInterfaceActionGroupHeaderScrollView"));
+    if (!header) return nil;
+    if (failure) *failure="location-parts-unmatched";
     id actions=LAReadObject(group,"actionSequenceView");
     id backdrop=LAReadObject(group,"backgroundView");
     Class sequence=objc_getClass("_UIInterfaceActionRepresentationsSequenceView");
-    if (!header || !sequence || ![actions isKindOfClass:sequence] ||
+    if (!sequence || ![actions isKindOfClass:sequence] ||
         ![actions isKindOfClass:UIView.class] || ![backdrop isKindOfClass:UIView.class]) return nil;
+    if (failure) *failure="location-backdrop-unsuitable";
     UIView *surface=backdrop;
     if ([surface isKindOfClass:UIVisualEffectView.class]) {
         UIVisualEffectView *effectView=(UIVisualEffectView *)surface;
@@ -830,14 +853,17 @@ static void LARestoreNativeParts(UIAlertController *alert) {
     [CATransaction commit];
 }
 
-static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView *map) {
-    LANativeParts *next=LAResolveNativeParts(alert.viewIfLoaded);
+static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView *map, const char **failure) {
+    LANativeParts *next=LAResolveNativeParts(alert.viewIfLoaded,failure);
+    if (map && !next) return NO;
     if (map) {
+        if (failure) *failure="location-map-ancestry";
         // The hosted map must occupy its own panel, not the header or actions.
         if (!next.group || map==next.group || map.window!=next.group.window ||
             ![map isDescendantOfView:next.group] || [next.header isDescendantOfView:map] ||
             [next.actions isDescendantOfView:map] || [map isDescendantOfView:next.actions] ||
             [next.backdrop isDescendantOfView:map] || [map isDescendantOfView:next.backdrop]) return NO;
+        if (failure) *failure="location-map-geometry";
         CGRect frame=[map convertRect:map.bounds toView:next.group];
         CGRect actions=[next.actions convertRect:next.actions.bounds toView:next.group];
         if (CGRectIsEmpty(actions) || CGRectIsEmpty(frame) || CGRectIsInfinite(frame) ||
@@ -855,6 +881,7 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
     }
     UIView *backdrop=next.backdrop;
     UIView *parent=backdrop.superview;
+    if (failure) *failure="location-backdrop-unavailable";
     if (!parent || (!parts && backdrop.hidden)) return NO;
     BOOL dark=alert.traitCollection.userInterfaceStyle==UIUserInterfaceStyleDark;
     [CATransaction begin];
@@ -897,7 +924,10 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
         if (!map.clipsToBounds) map.clipsToBounds=YES;
     }
     [CATransaction commit];
-    if (!attached) LARestoreNativeParts(alert);
+    if (!attached) {
+        if (failure) *failure="location-decoration-unattached";
+        LARestoreNativeParts(alert);
+    }
     return attached;
 }
 
@@ -952,13 +982,19 @@ static BOOL LAIsLocationPrompt(UIAlertController *alert) {
 
 // Look only inside the alert's existing child-controller hierarchy. Clip the
 // single native map host in place; never move it or add a touchable view.
-static UIView *LANativeLocationViewport(UIAlertController *alert) {
+static UIView *LANativeLocationViewport(UIAlertController *alert, const char **failure) {
+    if (failure) *failure="location-host-not-ready";
     if (alert.preferredStyle!=UIAlertControllerStyleAlert || alert.textFields.count || alert.actions.count<2) return nil;
     UIView *root=alert.viewIfLoaded;
     Class hostClass=objc_getClass("_SBSUICFUserNotificationContentHostViewController");
-    if (!root.window || root.window.isHidden || !hostClass) return nil;
+    if (!root.window || root.window.isHidden) return nil;
+    if (!hostClass) {
+        if (failure) *failure="location-host-class-unavailable";
+        return nil;
+    }
     id item=LAReadObject(alert,"alertItem");
     if (!item || LASharingNotification(item)) return nil;
+    if (failure) *failure="location-host-unmatched";
     NSMutableArray<UIViewController *> *queue=[NSMutableArray arrayWithObject:alert];
     UIView *match=nil;
     for (NSUInteger i=0;i<queue.count;i++) {
@@ -967,7 +1003,10 @@ static UIView *LANativeLocationViewport(UIAlertController *alert) {
             UIView *view=controller.viewIfLoaded;
             if (view && LAReadObject(controller,"userNotification")==item && !view.hidden && view!=root &&
                 view.window==root.window && [view isDescendantOfView:root]) {
-                if (match) return nil;
+                if (match) {
+                    if (failure) *failure="location-host-ambiguous";
+                    return nil;
+                }
                 match=view;
             }
             continue;
@@ -986,6 +1025,11 @@ static const char *LACommonBlockReason(UIAlertController *alert, LAConfig config
     // This system dialog may use native glass only; it must never enter the overlay.
     if (LAIsLocationPrompt(alert)) return "location-native";
     if (LARequiresStockUI(alert)) return "stock-only";
+    // Do not replace a single-button dialog with only its button if we cannot
+    // read its content. Native UIKit can still display hosted or rich content.
+    if (alert.preferredStyle==UIAlertControllerStyleAlert && alert.actions.count==1 && !alert.textFields.count &&
+        !alert.title.length && !alert.message.length && !LAAttributedContent(alert,YES).length &&
+        !LAAttributedContent(alert,NO).length) return "unreadable-content";
     for (UIAlertAction *action in alert.actions) {
         if (LAReadObject(action,"_contentViewController")) return "custom-action";
     }
@@ -1048,7 +1092,7 @@ static void LAUseNativeRoute(UIAlertController *alert, LAPresentation *state, LA
                              BOOL permitted, const char *reason) {
     LAShowNative(alert);
     BOOL canDecorate=permitted && alert.preferredStyle==UIAlertControllerStyleAlert && alert.actions.count;
-    if (canDecorate && LAApplyNativeParts(alert,config,nil)) {
+    if (canDecorate && LAApplyNativeParts(alert,config,nil,NULL)) {
         LAUpdateNativeCard(alert,config,NO);
         LATraceRoute(state,alert,config,"native-glass",reason);
         return;
@@ -1072,12 +1116,14 @@ static LAPane *LAApplyPresentation(UIAlertController *alert, BOOL animated, BOOL
         if (excluded) {
             if (strcmp(excluded,"location-native")==0) {
                 LAShowNative(alert);
-                UIView *map=LANativeLocationViewport(alert);
-                if (map && LAApplyNativeParts(alert,config,map)) {
+                const char *failure="location-host-unmatched";
+                UIView *map=LANativeLocationViewport(alert,&failure);
+                if (map && LAApplyNativeParts(alert,config,map,&failure)) {
                     LAUpdateNativeCard(alert,config,NO);
                     LATraceRoute(state,alert,config,"native-glass",excluded);
                     return nil;
                 }
+                excluded=failure;
             }
             LAUseNativeRoute(alert,state,config,NO,excluded);
             return nil;
@@ -1148,7 +1194,7 @@ static LAPane *LAApplyPresentation(UIAlertController *alert, BOOL animated, BOOL
         if (host.subviews.lastObject!=pane) [host bringSubviewToFront:pane];
         if (moved || rebuild || inputs.count) [pane setNeedsLayout];
         if (moved && animated) [pane enter];
-        LATraceRoute(state,alert,config,"overlay","mounted");
+        LATraceRoute(state,alert,config,"overlay",pane.homeRemovalOrder ? "home-removal-order" : "mounted");
         return pane;
     } @finally { state.updating=NO; }
 }
@@ -1253,6 +1299,8 @@ static void LAContentChanged(UIAlertController *alert, SEL sel, id value) {
     else if (sel==@selector(setPreferredAction:)) original=gSetPreferred;
     else if (sel==sel_registerName("setAttributedTitle:")) original=gSetAttributedTitle;
     else if (sel==sel_registerName("setAttributedMessage:")) original=gSetAttributedMessage;
+    else if (sel==sel_registerName("_setAttributedTitle:")) original=gSetPrivateAttributedTitle;
+    else if (sel==sel_registerName("_setAttributedMessage:")) original=gSetPrivateAttributedMessage;
     else if (sel==@selector(addAction:)) original=gAddAction;
     else if (sel==@selector(preferredContentSizeDidChangeForChildContentContainer:)) original=gContentSizeChanged;
     else if (sel==@selector(traitCollectionDidChange:)) original=gTraitsChanged;
@@ -1329,6 +1377,7 @@ __attribute__((constructor)) static void LiquidAlertInit(void) {
             // The rich-text setters are private and optional; absence must not
             // prevent the public layout hooks from being installed.
             const struct { const char *name; IMP *saved; } richHooks[]={
+                {"_setAttributedTitle:",&gSetPrivateAttributedTitle}, {"_setAttributedMessage:",&gSetPrivateAttributedMessage},
                 {"setAttributedTitle:",&gSetAttributedTitle}, {"setAttributedMessage:",&gSetAttributedMessage}
             };
             for (NSUInteger i=0;i<sizeof(richHooks)/sizeof(*richHooks);i++) {
