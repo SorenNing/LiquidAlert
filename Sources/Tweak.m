@@ -6,14 +6,31 @@
 #import <string.h>
 #import <unistd.h>
 #import <math.h>
+#import <dlfcn.h>
 #import "LiquidAlertRuntime.h"
 #import "LiquidAlertGlassView.h"
 
 // Layout translated from bilalgursen/liquid-glass GlassDialog (MIT).
-static char kPane, kNativeStyle;
-static IMP gWillAppear, gWillDisappear, gDidDisappear, gAppLayout, gDesktopLayout;
+typedef void (^LAActionHandler)(UIAlertAction *);
+static char kPane, kNativeStyle, kPresentation, kAction;
+static IMP gDidLoad, gWillAppear, gDidAppear, gWillDisappear, gDidDisappear, gDidLayout;
+static IMP gContentSizeChanged, gTraitsChanged, gAddAction, gAddField, gSetTitle, gSetMessage, gSetPreferred;
+static IMP gActionFactory, gSetEnabled;
+static BOOL gDesktop;
 
-// Private UIKit bridge: reject unknown ABIs instead of imitating an action callback.
+@class LAButton;
+@interface LAActionState : NSObject
+@property(nonatomic,copy) LAActionHandler handler;
+@property(nonatomic,weak) LAButton *button;
+@end
+@implementation LAActionState
+@end
+
+static LAActionState *LAStateForAction(UIAlertAction *action) {
+    return action ? objc_getAssociatedObject(action,&kAction) : nil;
+}
+
+// Private UIKit bridge: call only when the runtime signature agrees.
 static SEL LANativeActionSelector(UIAlertController *alert) {
     SEL selector=sel_registerName("_dismissAnimated:triggeringAction:");
     if (![alert respondsToSelector:selector]) return NULL;
@@ -26,8 +43,11 @@ static SEL LANativeActionSelector(UIAlertController *alert) {
 
 @interface LAButton : UIButton
 @property(nonatomic,weak) UIAlertAction *nativeAction;
+@property(nonatomic) BOOL acceptsUpdates;
+- (void)syncEnabled:(BOOL)enabled;
 @end
 @implementation LAButton
+- (void)syncEnabled:(BOOL)enabled { self.enabled=enabled; self.alpha=enabled ? 1 : 0.4; }
 - (void)setHighlighted:(BOOL)highlighted {
     [super setHighlighted:highlighted];
     [UIView animateWithDuration:0.15 delay:0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
@@ -36,6 +56,55 @@ static SEL LANativeActionSelector(UIAlertController *alert) {
 }
 @end
 
+// Keep the original UITextField, delegate, targets and text. Save the original
+// hierarchy/constraints so cancel or reuse cannot leave a field detached.
+@interface LAFieldPlacement : NSObject
+@property(nonatomic,strong) UITextField *field;
+@property(nonatomic,strong) UIView *parent;
+@property(nonatomic) NSUInteger index;
+@property(nonatomic) CGRect frame;
+@property(nonatomic) BOOL translatesMask;
+@property(nonatomic) BOOL arranged;
+@property(nonatomic) NSUInteger arrangedIndex;
+@property(nonatomic,strong) NSLayoutConstraint *glassHeight;
+@property(nonatomic) CGFloat cornerRadius;
+@property(nonatomic,copy) CALayerCornerCurve cornerCurve;
+@property(nonatomic,copy) NSArray<NSLayoutConstraint *> *constraints;
+@end
+@implementation LAFieldPlacement
+@end
+
+static NSArray<LAFieldPlacement *> *LAInputPlacements(UIAlertController *alert, UIView *root, NSSet<UITextField *> *placed) {
+    NSMutableArray *out=[NSMutableArray new];
+    for (UITextField *field in [alert.textFields copy]) {
+        if ([placed containsObject:field]) continue;
+        UIView *parent=field.superview;
+        if (parent && ![field isDescendantOfView:root]) return nil;
+        LAFieldPlacement *saved=[LAFieldPlacement new];
+        saved.field=field; saved.parent=parent;
+        saved.index=parent ? [parent.subviews indexOfObjectIdenticalTo:field] : NSNotFound;
+        if ([parent isKindOfClass:UIStackView.class]) {
+            saved.arrangedIndex=[((UIStackView *)parent).arrangedSubviews indexOfObjectIdenticalTo:field];
+            saved.arranged=saved.arrangedIndex!=NSNotFound;
+        }
+        saved.cornerRadius=field.layer.cornerRadius;
+        saved.cornerCurve=field.layer.cornerCurve;
+        saved.frame=field.frame; saved.translatesMask=field.translatesAutoresizingMaskIntoConstraints;
+        NSMutableArray *active=[NSMutableArray new];
+        for (UIView *owner=field;owner;owner=owner.superview) {
+            for (NSLayoutConstraint *c in owner.constraints) {
+                // UIStackView regenerates its own arranged-subview constraints.
+                if (saved.arranged && [c.identifier hasPrefix:@"UISV-"]) continue;
+                if (c.isActive && (c.firstItem==field || c.secondItem==field)) [active addObject:c];
+            }
+            if (owner==root) break;
+        }
+        saved.constraints=active;
+        [out addObject:saved];
+    }
+    return out;
+}
+
 @interface LAPane : UIView
 @property(nonatomic,weak) UIAlertController *alert;
 @property(nonatomic,strong) UIView *card;
@@ -43,15 +112,26 @@ static SEL LANativeActionSelector(UIAlertController *alert) {
 @property(nonatomic,strong) LiquidAlertGlassView *glass;
 @property(nonatomic,strong) UILabel *heading;
 @property(nonatomic,strong) UILabel *body;
+@property(nonatomic,strong) UIStackView *fieldStack;
 @property(nonatomic,copy) NSArray<LAButton *> *buttons;
 @property(nonatomic) LAConfig config;
 @property(nonatomic,weak) UIView *nativeRoot;
-@property(nonatomic,strong) CALayer *nativeMask;
-@property(nonatomic) BOOL nativeWasInteractive;
-@property(nonatomic) SEL nativeAction;
+@property(nonatomic,copy) NSArray<NSLayoutConstraint *> *hostConstraints;
+@property(nonatomic) BOOL rootHidden;
+@property(nonatomic) CGFloat rootAlpha;
+@property(nonatomic) BOOL suppressed;
+@property(nonatomic) BOOL actionSheet;
 @property(nonatomic) BOOL closing;
+@property(nonatomic,copy) NSArray<LAFieldPlacement *> *inputs;
+@property(nonatomic) CGRect keyboardScreenFrame;
 - (instancetype)initWithAlert:(UIAlertController *)alert config:(LAConfig)config frame:(CGRect)frame;
 - (void)enter;
+- (void)rebuildContent;
+- (void)setClosing:(BOOL)closing;
+- (BOOL)dispatchCancel;
+- (void)fieldDidEndOnExit:(UITextField *)field;
+- (void)mountInputs:(NSArray<LAFieldPlacement *> *)inputs;
+- (void)restoreInputs;
 - (void)choose:(LAButton *)button;
 @end
 
@@ -63,12 +143,11 @@ static const CGFloat LAButtonSpacing = 10.0;
 - (instancetype)initWithAlert:(UIAlertController *)alert config:(LAConfig)config frame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     _alert=alert;
+    _keyboardScreenFrame=CGRectNull;
     _config=config;
     self.overrideUserInterfaceStyle=alert.traitCollection.userInterfaceStyle;
-    self.autoresizingMask=UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.accessibilityViewIsModal=YES;
-    BOOL dark=alert.traitCollection.userInterfaceStyle==UIUserInterfaceStyleDark;
-    UIColor *ink=dark ? UIColor.whiteColor : [UIColor colorWithWhite:23.0/255 alpha:1];
+    _actionSheet=alert.preferredStyle==UIAlertControllerStyleActionSheet;
     _card=[UIView new];
     [self addSubview:_card];
     _scroll=[UIScrollView new];
@@ -78,6 +157,32 @@ static const CGFloat LAButtonSpacing = 10.0;
     _heading=[UILabel new];
     _heading.accessibilityTraits=UIAccessibilityTraitHeader;
     _body=[UILabel new];
+    [_scroll addSubview:_heading];
+    [_scroll addSubview:_body];
+    _fieldStack=[[UIStackView alloc] initWithFrame:CGRectZero];
+    _fieldStack.axis=UILayoutConstraintAxisVertical;
+    _fieldStack.spacing=8;
+    [_scroll addSubview:_fieldStack];
+    if (_actionSheet) {
+        UITapGestureRecognizer *tap=[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(outsideTapped:)];
+        [self addGestureRecognizer:tap];
+        tap.cancelsTouchesInView=NO;
+    }
+    [self rebuildContent];
+    return self;
+}
+
+- (void)rebuildContent {
+    UIAlertController *alert=self.alert;
+    LAConfig config=self.config;
+    self.overrideUserInterfaceStyle=alert.traitCollection.userInterfaceStyle;
+    BOOL dark=alert.traitCollection.userInterfaceStyle==UIUserInterfaceStyleDark;
+    UIColor *ink=dark ? UIColor.whiteColor : [UIColor colorWithWhite:23.0/255 alpha:1];
+    for (LAButton *button in self.buttons) {
+        LAActionState *state=LAStateForAction(button.nativeAction);
+        if (state.button==button) state.button=nil;
+        [button removeFromSuperview];
+    }
     NSArray *labels=@[_heading,_body];
     NSArray *texts=@[alert.title ?: @"",alert.message ?: @""];
     for (NSUInteger i=0;i<labels.count;i++) {
@@ -87,10 +192,10 @@ static const CGFloat LAButtonSpacing = 10.0;
         p.lineBreakMode=NSLineBreakByWordWrapping;
         if (i==0) p.alignment=NSTextAlignmentCenter;
         label.numberOfLines=0;
+        label.hidden=![(NSString *)texts[i] length];
         label.attributedText=[[NSAttributedString alloc] initWithString:texts[i] attributes:@{
             NSFontAttributeName:[UIFont systemFontOfSize:i==0 ? 17 : 15 weight:i==0 ? UIFontWeightSemibold : UIFontWeightRegular],
             NSForegroundColorAttributeName:[ink colorWithAlphaComponent:i==0 ? 1 : 0.70], NSParagraphStyleAttributeName:p }];
-        [_scroll addSubview:label];
     }
     // Logical order: cancel first, preferred (or last non-cancel) trailing.
     NSArray<UIAlertAction *> *actions=alert.actions;
@@ -98,15 +203,21 @@ static const CGFloat LAButtonSpacing = 10.0;
     if (!primary) for (UIAlertAction *action in actions.reverseObjectEnumerator) if (action.style!=UIAlertActionStyleCancel) { primary=action; break; }
     if (primary.style==UIAlertActionStyleCancel) primary=nil;
     NSMutableArray<UIAlertAction *> *ordered=[NSMutableArray new];
-    for (UIAlertAction *action in actions) if (action.style==UIAlertActionStyleCancel) [ordered addObject:action];
-    for (UIAlertAction *action in actions) if (action.style!=UIAlertActionStyleCancel && action!=primary) [ordered addObject:action];
-    if (primary) [ordered addObject:primary];
+    if (!self.actionSheet) {
+        for (UIAlertAction *action in actions) if (action.style==UIAlertActionStyleCancel) [ordered addObject:action];
+        for (UIAlertAction *action in actions) if (action.style!=UIAlertActionStyleCancel && action!=primary) [ordered addObject:action];
+        if (primary) [ordered addObject:primary];
+    } else {
+        for (UIAlertAction *action in actions) if (action.style!=UIAlertActionStyleCancel) [ordered addObject:action];
+        for (UIAlertAction *action in actions) if (action.style==UIAlertActionStyleCancel) [ordered addObject:action];
+    }
     NSMutableArray *buttons=[NSMutableArray new];
     for (UIAlertAction *action in ordered) {
         LAButton *button=[LAButton buttonWithType:UIButtonTypeCustom];
         button.nativeAction=action;
-        button.enabled=action.enabled;
-        button.alpha=action.enabled ? 1 : 0.4;
+        button.acceptsUpdates=!self.closing;
+        [button syncEnabled:action.enabled && button.acceptsUpdates];
+        LAStateForAction(action).button=button;
         button.titleLabel.font=[UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
         button.titleLabel.lineBreakMode=NSLineBreakByTruncatingTail;
         [button setTitle:action.title forState:UIControlStateNormal];
@@ -127,13 +238,98 @@ static const CGFloat LAButtonSpacing = 10.0;
         [buttons addObject:button];
         [_scroll addSubview:button];
     }
-    _buttons=[buttons copy];
-    return self;
+    self.buttons=buttons;
+    [self setNeedsLayout];
+}
+
+- (void)mountInputs:(NSArray<LAFieldPlacement *> *)inputs {
+    if (!inputs.count) return;
+    if (!self.inputs.count) {
+        NSNotificationCenter *nc=NSNotificationCenter.defaultCenter;
+        [nc addObserver:self selector:@selector(keyboardGeometryChanged:) name:UIKeyboardWillChangeFrameNotification object:nil];
+        [nc addObserver:self selector:@selector(keyboardGeometryChanged:) name:UIKeyboardWillHideNotification object:nil];
+    }
+    self.inputs=self.inputs ? [self.inputs arrayByAddingObjectsFromArray:inputs] : inputs;
+    for (LAFieldPlacement *saved in inputs) {
+        UITextField *field=saved.field;
+        [NSLayoutConstraint deactivateConstraints:saved.constraints];
+        if (saved.arranged) [((UIStackView *)saved.parent) removeArrangedSubview:field];
+        field.layer.cornerRadius=22;
+        field.layer.cornerCurve=kCACornerCurveContinuous;
+        field.translatesAutoresizingMaskIntoConstraints=NO;
+        [self.fieldStack addArrangedSubview:field];
+        [field addTarget:self action:@selector(fieldDidEndOnExit:) forControlEvents:UIControlEventEditingDidEndOnExit];
+        saved.glassHeight=[field.heightAnchor constraintEqualToConstant:MAX(40,field.intrinsicContentSize.height)];
+        saved.glassHeight.priority=UILayoutPriorityRequired-1;
+        saved.glassHeight.active=YES;
+    }
+}
+
+- (void)restoreInputs {
+    if (!self.inputs.count) return;
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    // Move all fields back before restoring constraints between fields.
+    NSArray *ordered=[self.inputs sortedArrayUsingComparator:^NSComparisonResult(LAFieldPlacement *a,LAFieldPlacement *b) {
+        NSUInteger ai=a.arranged ? a.arrangedIndex : a.index;
+        NSUInteger bi=b.arranged ? b.arrangedIndex : b.index;
+        if (ai<bi) return NSOrderedAscending;
+        return ai>bi ? NSOrderedDescending : NSOrderedSame;
+    }];
+    for (LAFieldPlacement *saved in ordered) {
+        UITextField *field=saved.field;
+        [field removeTarget:self action:@selector(fieldDidEndOnExit:) forControlEvents:UIControlEventEditingDidEndOnExit];
+        saved.glassHeight.active=NO;
+        if (field.superview!=self.fieldStack) continue;
+        [self.fieldStack removeArrangedSubview:field];
+        [field removeFromSuperview];
+        if (saved.arranged) {
+            UIStackView *parent=(UIStackView *)saved.parent;
+            [parent insertArrangedSubview:field atIndex:MIN(saved.arrangedIndex,parent.arrangedSubviews.count)];
+        } else if (saved.parent) {
+            [saved.parent insertSubview:field atIndex:MIN(saved.index,saved.parent.subviews.count)];
+        }
+        field.layer.cornerRadius=saved.cornerRadius;
+        field.layer.cornerCurve=saved.cornerCurve;
+        field.translatesAutoresizingMaskIntoConstraints=saved.translatesMask;
+        field.frame=saved.frame;
+    }
+    for (LAFieldPlacement *saved in ordered) {
+        if (saved.field.superview!=saved.parent) continue;
+        BOOL attached=[saved.field isDescendantOfView:self.nativeRoot];
+        for (NSLayoutConstraint *constraint in saved.constraints) {
+            id a=constraint.firstItem, b=constraint.secondItem;
+            UIView *first=[a isKindOfClass:UILayoutGuide.class] ? [(UILayoutGuide *)a owningView] : a;
+            UIView *second=[b isKindOfClass:UILayoutGuide.class] ? [(UILayoutGuide *)b owningView] : b;
+            if ((!second && first==saved.field) || (attached && [first isDescendantOfView:self.nativeRoot] &&
+                (!second || [second isDescendantOfView:self.nativeRoot]))) constraint.active=YES;
+        }
+    }
+    self.inputs=nil;
+}
+
+- (void)keyboardGeometryChanged:(NSNotification *)note {
+    self.keyboardScreenFrame=[note.name isEqualToString:UIKeyboardWillHideNotification] ? CGRectNull :
+        [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    [self setNeedsLayout];
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGRect safe=UIEdgeInsetsInsetRect(self.bounds,self.safeAreaInsets);
+    if (self.inputs.count && self.window) {
+        CGRect keyboard=CGRectNull;
+        if (!CGRectIsNull(self.keyboardScreenFrame)) {
+            CGRect inWindow=[self.window convertRect:self.keyboardScreenFrame fromCoordinateSpace:self.window.screen.coordinateSpace];
+            keyboard=[self convertRect:inWindow fromView:self.window];
+        } else {
+            keyboard=self.keyboardLayoutGuide.layoutFrame;
+            // Docked keyboard only; when hidden the guide tracks the safe-area strip.
+            if (CGRectGetHeight(keyboard)<=self.safeAreaInsets.bottom+1) keyboard=CGRectNull;
+        }
+        CGRect overlap=CGRectIntersection(keyboard,safe);
+        if (!CGRectIsNull(overlap) && !CGRectIsEmpty(overlap) && CGRectGetWidth(overlap)>=safe.size.width*0.65 &&
+            CGRectGetMinY(overlap)-CGRectGetMinY(safe)>=100) safe.size.height=CGRectGetMinY(overlap)-CGRectGetMinY(safe);
+    }
     CGSize size=safe.size;
     CGFloat w=MIN(LACardWidth,MAX(1,size.width-32));
     CGFloat bodyWidth=MAX(1,w-44), buttonWidth=MAX(1,w-28);
@@ -146,8 +342,43 @@ static const CGFloat LAButtonSpacing = 10.0;
         label.frame=CGRectMake(22,y,bodyWidth,h);
         y+=h;
     }
+    if (self.inputs.count) {
+        CGFloat inputHeight=0;
+        for (LAFieldPlacement *saved in self.inputs) {
+            if (!saved.field.hidden) inputHeight+=MAX(40,saved.field.intrinsicContentSize.height)+8;
+        }
+        if (inputHeight>0) {
+            y+=14;
+            inputHeight-=8;
+            self.fieldStack.frame=CGRectMake(22,y,bodyWidth,inputHeight);
+            y+=inputHeight;
+        } else self.fieldStack.frame=CGRectZero;
+    }
     NSUInteger count=self.buttons.count;
-    if (count) {
+    if (self.actionSheet && count) {
+        if (y>23) y+=26;
+        NSUInteger firstCancel=0;
+        while (firstCancel<count && self.buttons[firstCancel].nativeAction.style!=UIAlertActionStyleCancel) {
+            self.buttons[firstCancel++].frame=CGRectMake(14,y,buttonWidth,LAButtonHeight);
+            y+=LAButtonHeight+LAButtonSpacing;
+        }
+        if (firstCancel>0 && firstCancel<count) y+=8;
+        NSUInteger cancels=count-firstCancel;
+        BOOL sideBySide=cancels==2;
+        CGFloat half=(buttonWidth-LAButtonSpacing)/2;
+        if (sideBySide) {
+            for (NSUInteger i=firstCancel;i<count;i++) {
+                if ([self.buttons[i] sizeThatFits:CGSizeMake(CGFLOAT_MAX,LAButtonHeight)].width+40>half) sideBySide=NO;
+            }
+        }
+        BOOL rtl=self.effectiveUserInterfaceLayoutDirection==UIUserInterfaceLayoutDirectionRightToLeft;
+        for (NSUInteger i=firstCancel;i<count;i++) {
+            CGFloat x=sideBySide && ((i>firstCancel)!=rtl) ? 14+half+LAButtonSpacing : 14;
+            self.buttons[i].frame=CGRectMake(x,y,sideBySide ? half : buttonWidth,LAButtonHeight);
+            if (!sideBySide || i+1==count) y+=LAButtonHeight+LAButtonSpacing;
+        }
+        y-=LAButtonSpacing;
+    } else if (count) {
         if (y>23) y+=26;
         CGFloat available=buttonWidth-LAButtonSpacing;
         CGFloat leading=available*0.5;
@@ -172,7 +403,8 @@ static const CGFloat LAButtonSpacing = 10.0;
     }
     y+=14;
     CGFloat h=MIN(y,MAX(1,size.height-32));
-    self.card.frame=CGRectMake(round(CGRectGetMidX(safe)-w/2), round(CGRectGetMidY(safe)-h/2),w,h);
+    CGFloat top=CGRectGetMidY(safe)-h/2;
+    self.card.frame=CGRectMake(round(CGRectGetMidX(safe)-w/2),round(top),w,h);
     self.glass.frame=self.card.bounds;
     self.scroll.frame=self.card.bounds;
     self.scroll.contentSize=CGSizeMake(w,y);
@@ -196,49 +428,72 @@ static const CGFloat LAButtonSpacing = 10.0;
     [self.card.layer addAnimation:motion forKey:@"la.scale"];
 }
 
-- (void)choose:(LAButton *)button {
-    UIAlertController *alert=self.alert;
-    if (self.closing || !alert.presentingViewController || alert.isBeingDismissed) return;
-    UIAlertAction *action=button.nativeAction;
-    if (!action.enabled || [alert.actions indexOfObjectIdenticalTo:action]==NSNotFound) return;
-    self.closing=YES;
-    ((void(*)(id,SEL,BOOL,UIAlertAction *))objc_msgSend)(alert,self.nativeAction,YES,action);
+- (void)setClosing:(BOOL)closing {
+    _closing=closing;
+    for (LAButton *button in self.buttons) {
+        button.acceptsUpdates=!closing;
+        [button syncEnabled:!closing && button.nativeAction.enabled];
+    }
 }
 
-- (BOOL)accessibilityPerformEscape {
+- (void)choose:(LAButton *)button {
+    UIAlertController *alert=self.alert;
+    if (self.closing || !button.enabled || !self.window || alert.isBeingDismissed) return;
+    UIAlertAction *action=button.nativeAction;
+    LAActionState *state=LAStateForAction(action);
+    if (!state || !action.enabled || [alert.actions indexOfObjectIdenticalTo:action]==NSNotFound) return;
+    if (!alert.presentingViewController && !alert.presentationController.presentingViewController) return;
+    SEL selector=LANativeActionSelector(alert);
+    self.closing=YES;
+    [self endEditing:YES];
+    if (selector) {
+        ((void(*)(id,SEL,BOOL,UIAlertAction *))objc_msgSend)(alert,selector,YES,action);
+    } else {
+        LAActionHandler handler=[state.handler copy];
+        [alert dismissViewControllerAnimated:YES completion:^{ if (handler) handler(action); }];
+    }
+}
+
+- (void)fieldDidEndOnExit:(UITextField *)field {
+    if (self.closing || !self.window || field.superview!=self.fieldStack || field.markedTextRange) return;
+    UIAlertController *alert=self.alert;
+    UIAlertAction *action=alert.preferredAction;
+    if (!action || action.style==UIAlertActionStyleCancel) {
+        action=nil;
+        for (UIAlertAction *candidate in alert.actions.reverseObjectEnumerator) {
+            if (candidate.style!=UIAlertActionStyleCancel) { action=candidate; break; }
+        }
+    }
+    if (!action) for (UIAlertAction *candidate in alert.actions) {
+        if (candidate.style!=UIAlertActionStyleCancel && candidate.enabled) { action=candidate; break; }
+    }
+    LAButton *button=LAStateForAction(action).button;
+    if (button.enabled) [button sendActionsForControlEvents:UIControlEventTouchUpInside];
+}
+
+- (BOOL)dispatchCancel {
     for (LAButton *button in self.buttons) {
-        if (button.nativeAction.enabled && button.nativeAction.style==UIAlertActionStyleCancel) {
-            [self choose:button]; return YES;
+        if (button.enabled && button.nativeAction.style==UIAlertActionStyleCancel) {
+            [button sendActionsForControlEvents:UIControlEventTouchUpInside];
+            return YES;
         }
     }
     return NO;
 }
+
+- (void)outsideTapped:(UITapGestureRecognizer *)tap {
+    if (self.closing || CGRectContainsPoint(self.card.frame,[tap locationInView:self])) return;
+    if ([self dispatchCancel]) return;
+    UIAlertController *alert=self.alert;
+    if (!self.window || alert.isBeingDismissed ||
+        (!alert.presentingViewController && !alert.presentationController.presentingViewController)) return;
+    self.closing=YES;
+    [self endEditing:YES];
+    [alert dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (BOOL)accessibilityPerformEscape { return [self dispatchCancel]; }
 @end
-
-// A system UI class may be private; do not treat arbitrary App-defined subclasses as native.
-static BOOL LAUIKitClass(Class cls) {
-    const char *image=class_getImageName(cls);
-    return image && (strstr(image,"/UIKitCore.framework/") || strstr(image,"/UIKit.framework/"));
-}
-
-static BOOL LAAppAlertAllowed(UIAlertController *alert) {
-    Class base=objc_getClass("UIAlertController");
-    Class actual=object_getClass(alert);
-    return base && actual && [alert isKindOfClass:base] && (actual==base || LAUIKitClass(actual));
-}
-
-static BOOL LACommonEligible(UIAlertController *alert, LAConfig config) {
-    if (!config.enabled || alert.preferredStyle!=UIAlertControllerStyleAlert || !alert.actions.count) return NO;
-    if (UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsReduceTransparencyEnabled() ||
-        UIContentSizeCategoryIsAccessibilityCategory(alert.traitCollection.preferredContentSizeCategory)) return NO;
-    for (UIAlertAction *action in alert.actions) if (!action.title.length) return NO;
-    return YES;
-}
-
-static BOOL LAOverlayEligible(UIAlertController *alert, LAConfig config) {
-    return object_getClass(alert)==objc_getClass("UIAlertController") && config.capsuleButtons &&
-        !alert.textFields.count && LACommonEligible(alert,config);
-}
 
 @interface LANativeCardStyle : NSObject
 @property(nonatomic,weak) UIVisualEffectView *surface;
@@ -334,161 +589,344 @@ static void LAUpdateNativeCard(UIAlertController *alert, LAConfig config, BOOL p
     style.busy=NO;
 }
 
-// First desktop pass: only notifications originating inside SpringBoard.
-// Unknown/remote sources and other alert items are never decorated.
-static BOOL LADesktopAlertAllowed(UIAlertController *alert) {
-    Class controller=objc_getClass("_SBAlertController");
-    Class itemClass=objc_getClass("SBUserNotificationAlert");
-    if (!controller || !itemClass || object_getClass(alert)!=controller ||
-        ![alert isKindOfClass:UIAlertController.class]) return NO;
-    SEL selector=sel_registerName("alertItem");
-    if (![alert respondsToSelector:selector]) return NO;
-    NSMethodSignature *sig=[alert methodSignatureForSelector:selector];
-    if (sig.numberOfArguments!=2 || sig.methodReturnType[0]!='@') return NO;
-    id item=((id(*)(id,SEL))objc_msgSend)(alert,selector);
-    if (object_getClass(item)!=itemClass) return NO;
-    Ivar field=class_getInstanceVariable(itemClass,"_originatingPID");
-    if (!field || strcmp(ivar_getTypeEncoding(field),@encode(pid_t))!=0) return NO;
-    ptrdiff_t offset=ivar_getOffset(field);
-    if (offset<0 || (size_t)offset+sizeof(pid_t)>class_getInstanceSize(itemClass)) return NO;
-    pid_t origin=0;
-    memcpy(&origin,(const char *)(__bridge const void *)item+offset,sizeof(origin));
-    return origin>0 && origin==getpid();
+// One state per presentation; queued updates cannot change a later presentation.
+@interface LAPresentation : NSObject
+@property(nonatomic) BOOL active;
+@property(nonatomic) BOOL closing;
+@property(nonatomic) BOOL updating;
+@property(nonatomic) BOOL queued;
+@end
+@implementation LAPresentation
+@end
+
+static id LAReadObject(id object, const char *method) {
+    SEL selector=sel_registerName(method);
+    if (![object respondsToSelector:selector]) return nil;
+    NSMethodSignature *sig=[object methodSignatureForSelector:selector];
+    if (sig.numberOfArguments!=2 || sig.methodReturnType[0]!='@') return nil;
+    return ((id(*)(id,SEL))objc_msgSend)(object,selector);
 }
 
-static void LAAppDidLayout(UIAlertController *alert, SEL sel) {
-    ((void(*)(id,SEL))gAppLayout)(alert,sel);
-    if (!NSThread.isMainThread || !LAAppAlertAllowed(alert) || objc_getAssociatedObject(alert,&kPane)) return;
-    LAConfig config=LAGetConfig();
-    BOOL permitted=alert.presentingViewController && LACommonEligible(alert,config);
-    LAUpdateNativeCard(alert,config,permitted);
+static BOOL LASharingNotification(id item) {
+    Class cls=objc_getClass("SBUserNotificationAlert");
+    if (!cls || ![item isKindOfClass:cls]) return NO;
+    Ivar ivar=class_getInstanceVariable(cls,"_originatingPID");
+    const char *type=ivar ? ivar_getTypeEncoding(ivar) : NULL;
+    if (!type || strcmp(type,@encode(int))!=0) return NO;
+    ptrdiff_t offset=ivar_getOffset(ivar);
+    if (offset<0 || (size_t)offset+sizeof(int)>class_getInstanceSize(object_getClass(item))) return NO;
+    int pid=0;
+    memcpy(&pid,(const char *)(__bridge const void *)item+offset,sizeof(pid));
+    if (pid<=0) return NO;
+    typedef int (*LAProcName)(int,void *,uint32_t);
+    static LAProcName nameForPID;
+    static dispatch_once_t once;
+    dispatch_once(&once,^{ nameForPID=(LAProcName)dlsym(RTLD_DEFAULT,"proc_name"); });
+    char name[256]={0};
+    int length=nameForPID ? nameForPID(pid,name,sizeof(name)) : 0;
+    return length>0 && strncmp(name,"sharingd",sizeof(name))==0;
 }
 
-static void LADesktopDidLayout(UIAlertController *alert, SEL sel) {
-    ((void(*)(id,SEL))gDesktopLayout)(alert,sel);
+// Leave security-sensitive, remote and custom content in the system's own UI.
+static BOOL LARequiresStockUI(UIAlertController *alert) {
+    NSBundle *bundle=NSBundle.mainBundle;
+    if ([bundle.bundleIdentifier isEqualToString:@"com.apple.InCallService"] ||
+        [NSProcessInfo.processInfo.processName isEqualToString:@"InCallService"]) return YES;
+    id item=LAReadObject(alert,"alertItem");
+    if (gDesktop && ([alert.viewIfLoaded.window isHidden] || LASharingNotification(item))) return YES;
+    id identifier=LAReadObject(item,"extensionIdentifier");
+    if ([identifier isKindOfClass:NSString.class] && [identifier length]) return YES;
+    for (UIViewController *child in alert.childViewControllers) {
+        if ([NSStringFromClass(child.class) hasPrefix:@"_SBSUICFUserNotificationContent"]) return YES;
+    }
+    return NO;
+}
+
+static BOOL LAOverlayEligible(UIAlertController *alert, LAConfig config) {
+    if (!config.enabled || !config.capsuleButtons || (gDesktop && !config.desktopAppearance)) return NO;
+    if (UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsReduceTransparencyEnabled() ||
+        UIContentSizeCategoryIsAccessibilityCategory(alert.traitCollection.preferredContentSizeCategory)) return NO;
+    if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion>25 || LARequiresStockUI(alert)) return NO;
+    if (alert.preferredStyle!=UIAlertControllerStyleAlert && alert.preferredStyle!=UIAlertControllerStyleActionSheet) return NO;
+    // Popovers keep their own anchored presentation and system dismissal behavior.
+    if (alert.preferredStyle==UIAlertControllerStyleActionSheet && alert.traitCollection.userInterfaceIdiom==UIUserInterfaceIdiomPad) return NO;
+    if (!alert.actions.count) return NO;
+    for (UIAlertAction *action in alert.actions) {
+        if (!LAStateForAction(action) || !action.title.length || LAReadObject(action,"_contentViewController")) return NO;
+    }
+    return YES;
+}
+
+static void LAShowNative(UIAlertController *alert) {
+    LAPane *pane=objc_getAssociatedObject(alert,&kPane);
+    if (!pane) return;
+    [pane restoreInputs];
+    for (LAButton *button in pane.buttons) {
+        LAActionState *state=LAStateForAction(button.nativeAction);
+        if (state.button==button) state.button=nil;
+    }
+    [NSLayoutConstraint deactivateConstraints:pane.hostConstraints ?: @[]];
+    [pane removeFromSuperview];
+    UIView *root=pane.nativeRoot;
+    if (pane.suppressed) {
+        root.hidden=pane.rootHidden;
+        root.alpha=pane.rootAlpha;
+    }
+    objc_setAssociatedObject(alert,&kPane,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static LAPane *LAApplyPresentation(UIAlertController *alert, BOOL animated, BOOL rebuild) {
+    LAPresentation *state=objc_getAssociatedObject(alert,&kPresentation);
+    if (!state.active || state.closing || state.updating || alert.isBeingDismissed) return nil;
+    LAPane *shown=objc_getAssociatedObject(alert,&kPane);
+    if (shown.closing) return nil;
+    state.updating=YES;
+    @try {
+        LAConfig config=LAGetConfig();
+        if (!LAOverlayEligible(alert,config)) {
+            LAShowNative(alert);
+            BOOL decorate=!gDesktop && !config.capsuleButtons && config.enabled &&
+                alert.preferredStyle==UIAlertControllerStyleAlert && !LARequiresStockUI(alert);
+            LAUpdateNativeCard(alert,config,decorate);
+            return nil;
+        }
+        UIView *root=alert.viewIfLoaded;
+        UIView *host=alert.presentationController.containerView ?: root.superview;
+        if (!root || !host || root==host || [host isKindOfClass:UIWindow.class] || !host.window || CGRectIsEmpty(host.bounds) ||
+            [host isDescendantOfView:root] || (root.superview && ![root isDescendantOfView:host])) {
+            LAShowNative(alert);
+            return nil;
+        }
+        LAPane *pane=objc_getAssociatedObject(alert,&kPane);
+        if (pane && pane.nativeRoot!=root) { LAShowNative(alert); pane=nil; }
+        NSArray<LAFieldPlacement *> *inputs=nil;
+        if (!pane || rebuild || pane.inputs.count!=alert.textFields.count) {
+            NSMutableSet<UITextField *> *placed=[NSMutableSet new];
+            for (LAFieldPlacement *saved in pane.inputs) [placed addObject:saved.field];
+            inputs=LAInputPlacements(alert,root,placed);
+            if (!inputs) { LAShowNative(alert); return nil; }
+        }
+        LAUpdateNativeCard(alert,config,NO);
+        if (!pane) {
+            pane=[[LAPane alloc] initWithAlert:alert config:config frame:host.bounds];
+            pane.nativeRoot=root;
+            pane.rootHidden=root.hidden;
+            pane.rootAlpha=root.alpha;
+            pane.glass=[[LiquidAlertGlassView alloc] initWithFrame:CGRectZero config:config];
+            [pane.card insertSubview:pane.glass atIndex:0];
+            pane.translatesAutoresizingMaskIntoConstraints=NO;
+            objc_setAssociatedObject(alert,&kPane,pane,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        } else if (rebuild) {
+            pane.config=config;
+            [pane rebuildContent];
+        }
+        BOOL moved=pane.superview!=host;
+        if (moved) {
+            [NSLayoutConstraint deactivateConstraints:pane.hostConstraints ?: @[]];
+            [pane removeFromSuperview];
+            [host addSubview:pane];
+            pane.hostConstraints=@[[pane.topAnchor constraintEqualToAnchor:host.topAnchor],
+                [pane.leadingAnchor constraintEqualToAnchor:host.leadingAnchor],
+                [pane.trailingAnchor constraintEqualToAnchor:host.trailingAnchor],
+                [pane.bottomAnchor constraintEqualToAnchor:host.bottomAnchor]];
+            [NSLayoutConstraint activateConstraints:pane.hostConstraints];
+        }
+        if (pane.superview!=host || pane.window!=host.window) {
+            LAShowNative(alert);
+            return nil;
+        }
+        [pane mountInputs:inputs];
+        // Only suppress after the sibling overlay has a valid window and layout.
+        if (moved) {
+            [pane setNeedsLayout];
+            [pane layoutIfNeeded];
+            if (CGRectIsEmpty(pane.card.bounds)) { LAShowNative(alert); return nil; }
+        }
+        if (objc_getAssociatedObject(alert,&kPresentation)!=state || state.closing || alert.isBeingDismissed) return nil;
+        if (root.alpha!=0) root.alpha=0;
+        if (!root.hidden) root.hidden=YES;
+        pane.suppressed=YES;
+        if (host.subviews.lastObject!=pane) [host bringSubviewToFront:pane];
+        if (moved || rebuild || inputs.count) [pane setNeedsLayout];
+        if (moved && animated) [pane enter];
+        return pane;
+    } @finally { state.updating=NO; }
+}
+
+static void LAQueueRefresh(UIAlertController *alert) {
     if (!NSThread.isMainThread) return;
-    LAConfig config=LAGetConfig();
-    BOOL permitted=config.desktopAppearance && LADesktopAlertAllowed(alert) && !alert.textFields.count && LACommonEligible(alert,config);
-    LAUpdateNativeCard(alert,config,permitted);
+    LAPresentation *state=objc_getAssociatedObject(alert,&kPresentation);
+    if (!state.active || state.queued || state.closing || state.updating) return;
+    state.queued=YES;
+    __weak UIAlertController *weakAlert=alert;
+    dispatch_async(dispatch_get_main_queue(),^{
+        UIAlertController *current=weakAlert;
+        state.queued=NO;
+        if (!current || objc_getAssociatedObject(current,&kPresentation)!=state || !state.active || state.closing) return;
+        LAApplyPresentation(current,NO,YES);
+    });
+}
+
+static LAPresentation *LAEnsurePresentation(UIAlertController *alert) {
+    LAPresentation *state=objc_getAssociatedObject(alert,&kPresentation);
+    if (!state) {
+        state=[LAPresentation new];
+        objc_setAssociatedObject(alert,&kPresentation,state,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return state;
+}
+
+static void LADidLoad(UIAlertController *alert, SEL sel) {
+    ((void(*)(id,SEL))gDidLoad)(alert,sel);
+    if (!NSThread.isMainThread) return;
+    LAPresentation *state=LAEnsurePresentation(alert);
+    // A controller can load its view long before it is presented.
+    if (!state.active && !state.closing && alert.isBeingPresented) state.active=YES;
+    if (state.active) LAApplyPresentation(alert,alert.isBeingPresented,NO);
 }
 
 static void LAWillAppear(UIAlertController *alert, SEL sel, BOOL animated) {
     ((void(*)(id,SEL,BOOL))gWillAppear)(alert,sel,animated);
-    if (!NSThread.isMainThread || object_getClass(alert)!=objc_getClass("UIAlertController") || objc_getAssociatedObject(alert,&kPane)) return;
-    LAConfig config=LAGetConfig();
-    if (!LAOverlayEligible(alert,config)) return;
-    SEL nativeAction=LANativeActionSelector(alert);
-    if (!nativeAction) return;
+    if (!NSThread.isMainThread) return;
+    LAPresentation *state=LAEnsurePresentation(alert);
+    state.active=YES;
+    state.closing=NO;
+    LAPane *pane=objc_getAssociatedObject(alert,&kPane);
+    pane.alpha=1;
+    pane.closing=NO;
+    LAApplyPresentation(alert,animated,YES);
+}
 
-    // Make a single decision before the first frame. If UIKit has not supplied
-    // a usable container, keep this presentation native; never patch it in later.
-    UIView *root=alert.viewIfLoaded;
-    UIView *container=alert.presentationController.containerView;
-    if (!root || !container || !alert.presentingViewController || root==container ||
-        [container isKindOfClass:UIWindow.class] || CGRectIsEmpty(container.bounds) || root.layer.mask) return;
-    // UIKit may insert the root after viewWillAppear. A detached root is fine;
-    // a root already attached to an unrelated hierarchy is not.
-    if (root.superview && ![root isDescendantOfView:container]) return;
+static void LADidAppear(UIAlertController *alert, SEL sel, BOOL animated) {
+    ((void(*)(id,SEL,BOOL))gDidAppear)(alert,sel,animated);
+    if (!NSThread.isMainThread) return;
+    LAPresentation *state=LAEnsurePresentation(alert);
+    if (!state.closing && alert.viewIfLoaded.window) state.active=YES;
+    LAPane *pane=LAApplyPresentation(alert,animated,NO);
+    UITextField *first=alert.textFields.firstObject;
+    if (pane.window && first && !first.isFirstResponder && [first isDescendantOfView:pane]) [first becomeFirstResponder];
+}
 
-    LiquidAlertGlassView *glass=[[LiquidAlertGlassView alloc] initWithFrame:CGRectZero config:config];
-    LAPane *pane=[[LAPane alloc] initWithAlert:alert config:config frame:container.bounds];
-    if (!glass || !pane) return;
-    pane.glass=glass;
-    [pane.card insertSubview:glass atIndex:0];
-    pane.nativeAction=nativeAction;
-    LAUpdateNativeCard(alert,config,NO);
-    pane.nativeRoot=root;
-    pane.nativeMask=[CALayer layer]; // Transparent mask; keep the UIKit view attached and visible to UIKit.
-    pane.nativeMask.frame=root.bounds;
-    pane.nativeWasInteractive=root.userInteractionEnabled;
-    [container addSubview:pane];
-    if (pane.superview!=container) return;
-    objc_setAssociatedObject(alert,&kPane,pane,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    root.layer.mask=pane.nativeMask;
-    root.userInteractionEnabled=NO;
-    [CATransaction commit];
-    [pane layoutIfNeeded];
-    if (animated) [pane enter];
+static void LADidLayout(UIAlertController *alert, SEL sel) {
+    ((void(*)(id,SEL))gDidLayout)(alert,sel);
+    if (!NSThread.isMainThread) return;
+    LAPresentation *state=objc_getAssociatedObject(alert,&kPresentation);
+    if (state.active) LAApplyPresentation(alert,NO,NO);
 }
 
 static void LAWillDisappear(UIAlertController *alert, SEL sel, BOOL animated) {
+    LAPresentation *state=NSThread.isMainThread ? objc_getAssociatedObject(alert,&kPresentation) : nil;
+    LAPane *pane=state ? objc_getAssociatedObject(alert,&kPane) : nil;
+    state.closing=YES;
+    pane.closing=YES;
+    if (pane && animated) {
+        [alert.transitionCoordinator animateAlongsideTransition:^(__unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
+            pane.alpha=0;
+        } completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+            if (ctx.isCancelled && objc_getAssociatedObject(alert,&kPresentation)==state) {
+                state.closing=NO;
+                pane.closing=NO;
+                pane.alpha=1;
+                LAQueueRefresh(alert);
+            }
+        }];
+    }
     ((void(*)(id,SEL,BOOL))gWillDisappear)(alert,sel,animated);
-    LAPane *pane=objc_getAssociatedObject(alert,&kPane);
-    if (!pane) return;
-    id<UIViewControllerTransitionCoordinator> coordinator=alert.transitionCoordinator;
-    if (!animated || !coordinator) return;
-    [coordinator animateAlongsideTransition:^(__unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
-        pane.alpha=0;
-    } completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
-        if (ctx.isCancelled) { pane.alpha=1; pane.closing=NO; }
-    }];
 }
 
 static void LADidDisappear(UIAlertController *alert, SEL sel, BOOL animated) {
+    LAPresentation *state=NSThread.isMainThread ? objc_getAssociatedObject(alert,&kPresentation) : nil;
     ((void(*)(id,SEL,BOOL))gDidDisappear)(alert,sel,animated);
+    if (!state || objc_getAssociatedObject(alert,&kPresentation)!=state) return;
+    state.closing=YES;
+    state.active=NO;
     LAUpdateNativeCard(alert,(LAConfig){0},NO);
-    LAPane *pane=objc_getAssociatedObject(alert,&kPane);
-    if (!pane) return;
-    [pane removeFromSuperview];
-    UIView *root=pane.nativeRoot;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    if (root.layer.mask==pane.nativeMask) root.layer.mask=nil;
-    root.userInteractionEnabled=pane.nativeWasInteractive;
-    [CATransaction commit];
-    objc_setAssociatedObject(alert,&kPane,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    LAShowNative(alert);
+    objc_setAssociatedObject(alert,&kPresentation,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
-static IMP LAReplace(Class cls, SEL sel, IMP replacement) {
-    Method m=class_getInstanceMethod(cls,sel);
-    if (!m) return NULL;
-    IMP original=method_getImplementation(m);
-    if (original==replacement) return NULL;
-    class_replaceMethod(cls,sel,replacement,method_getTypeEncoding(m));
-    return original;
+static void LAContentChanged(UIAlertController *alert, SEL sel, id value) {
+    IMP original=gSetTitle;
+    if (sel==@selector(setMessage:)) original=gSetMessage;
+    else if (sel==@selector(setPreferredAction:)) original=gSetPreferred;
+    else if (sel==@selector(addAction:)) original=gAddAction;
+    else if (sel==@selector(preferredContentSizeDidChangeForChildContentContainer:)) original=gContentSizeChanged;
+    else if (sel==@selector(traitCollectionDidChange:)) original=gTraitsChanged;
+    ((void(*)(id,SEL,id))original)(alert,sel,value);
+    LAQueueRefresh(alert);
 }
+
+static void LAAddTextField(UIAlertController *alert, SEL sel, void (^configure)(UITextField *)) {
+    ((void(*)(id,SEL,void (^)(UITextField *)))gAddField)(alert,sel,configure);
+    LAQueueRefresh(alert);
+}
+
+static UIAlertAction *LAMakeAction(id cls, SEL sel, NSString *title, UIAlertActionStyle style, LAActionHandler handler) {
+    UIAlertAction *action=((UIAlertAction *(*)(id,SEL,NSString *,UIAlertActionStyle,LAActionHandler))gActionFactory)(cls,sel,title,style,handler);
+    if (action) {
+        LAActionState *state=[LAActionState new];
+        state.handler=handler;
+        objc_setAssociatedObject(action,&kAction,state,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return action;
+}
+
+static void LASetActionEnabled(UIAlertAction *action, SEL sel, BOOL enabled) {
+    ((void(*)(id,SEL,BOOL))gSetEnabled)(action,sel,enabled);
+    if (!NSThread.isMainThread) return;
+    LAButton *button=LAStateForAction(action).button;
+    if (button) [button syncEnabled:action.enabled && button.acceptsUpdates];
+}
+
+typedef struct { Class cls; SEL sel; IMP imp; IMP *original; const char *types; } LAHook;
 
 __attribute__((constructor)) static void LiquidAlertInit(void) {
-    const char *process=getprogname();
-    if (!process) return;
-    BOOL desktop=strcmp(process,"SpringBoard")==0;
     @autoreleasepool {
+        const char *process=getprogname();
+        if (!process) return;
         NSBundle *bundle=NSBundle.mainBundle;
-        BOOL desktopBundle=[bundle.bundleIdentifier isEqualToString:@"com.apple.springboard"];
-        if (desktop!=desktopBundle || ![bundle.bundlePath.pathExtension isEqualToString:@"app"]) return;
-    }
-    static dispatch_once_t once;
-    dispatch_once(&once,^{
-        Class alert=objc_getClass("UIAlertController");
-        if (!alert) return;
-        SEL layout=@selector(viewDidLayoutSubviews);
-        if (desktop) {
-            // Default off: don't even install a desktop hook without a saved opt-in.
-            @autoreleasepool {
-                NSDictionary *prefs=[NSDictionary dictionaryWithContentsOfFile:LA_SNAPSHOT_PATH];
-                NSNumber *optIn=prefs[LA_KEY_DESKTOP_APPEARANCE];
-                if (![optIn isKindOfClass:NSNumber.class] || !optIn.boolValue) return;
-                LAConfig config=LAGetConfig();
-                if (!config.enabled || !config.desktopAppearance) return;
-            }
-            Class sb=objc_getClass("_SBAlertController");
-            if (!sb || !objc_getClass("SBUserNotificationAlert")) return;
-            BOOL descends=NO;
-            for (Class c=class_getSuperclass(sb); c; c=class_getSuperclass(c)) {
-                if (c==alert) { descends=YES; break; }
-            }
-            if (!descends || !class_getInstanceMethod(sb,layout)) return;
-            gDesktopLayout=LAReplace(sb,layout,(IMP)LADesktopDidLayout);
-            return; // Never install the App presentation/dismissal hooks here.
+        gDesktop=strcmp(process,"SpringBoard")==0;
+        if (gDesktop!=[bundle.bundleIdentifier isEqualToString:@"com.apple.springboard"] ||
+            ![bundle.bundlePath.pathExtension isEqualToString:@"app"]) return;
+        if (gDesktop) {
+            NSDictionary *prefs=[NSDictionary dictionaryWithContentsOfFile:LA_SNAPSHOT_PATH];
+            NSNumber *optIn=prefs[LA_KEY_DESKTOP_APPEARANCE];
+            if (![optIn isKindOfClass:NSNumber.class] || !optIn.boolValue) return;
         }
-        if (class_getInstanceMethod(alert,layout)) gAppLayout=LAReplace(alert,layout,(IMP)LAAppDidLayout);
-        SEL appear=@selector(viewWillAppear:), leaving=@selector(viewWillDisappear:), left=@selector(viewDidDisappear:);
-        if (!class_getInstanceMethod(alert,appear) || !class_getInstanceMethod(alert,leaving) ||
-            !class_getInstanceMethod(alert,left)) return;
-        gWillAppear=LAReplace(alert,appear,(IMP)LAWillAppear);
-        gWillDisappear=LAReplace(alert,leaving,(IMP)LAWillDisappear);
-        gDidDisappear=LAReplace(alert,left,(IMP)LADidDisappear);
-    });
+        static dispatch_once_t once;
+        dispatch_once(&once,^{
+            Class alert=objc_getClass("UIAlertController"), action=objc_getClass("UIAlertAction");
+            if (!alert || !action) return;
+            LAHook hooks[]={
+                {object_getClass(action),@selector(actionWithTitle:style:handler:),(IMP)LAMakeAction,&gActionFactory,NULL},
+                {action,@selector(setEnabled:),(IMP)LASetActionEnabled,&gSetEnabled,NULL},
+                {alert,@selector(viewDidLoad),(IMP)LADidLoad,&gDidLoad,NULL},
+                {alert,@selector(viewWillAppear:),(IMP)LAWillAppear,&gWillAppear,NULL},
+                {alert,@selector(viewDidAppear:),(IMP)LADidAppear,&gDidAppear,NULL},
+                {alert,@selector(viewDidLayoutSubviews),(IMP)LADidLayout,&gDidLayout,NULL},
+                {alert,@selector(preferredContentSizeDidChangeForChildContentContainer:),(IMP)LAContentChanged,&gContentSizeChanged,NULL},
+                {alert,@selector(traitCollectionDidChange:),(IMP)LAContentChanged,&gTraitsChanged,NULL},
+                {alert,@selector(viewWillDisappear:),(IMP)LAWillDisappear,&gWillDisappear,NULL},
+                {alert,@selector(viewDidDisappear:),(IMP)LADidDisappear,&gDidDisappear,NULL},
+                {alert,@selector(addAction:),(IMP)LAContentChanged,&gAddAction,NULL},
+                {alert,@selector(addTextFieldWithConfigurationHandler:),(IMP)LAAddTextField,&gAddField,NULL},
+                {alert,@selector(setTitle:),(IMP)LAContentChanged,&gSetTitle,NULL},
+                {alert,@selector(setMessage:),(IMP)LAContentChanged,&gSetMessage,NULL},
+                {alert,@selector(setPreferredAction:),(IMP)LAContentChanged,&gSetPreferred,NULL},
+            };
+            for (NSUInteger i=0;i<sizeof(hooks)/sizeof(*hooks);i++) {
+                LAHook *hook=&hooks[i];
+                Method method=class_getInstanceMethod(hook->cls,hook->sel);
+                if (!method) return;
+                IMP original=method_getImplementation(method);
+                if (!original || original==hook->imp) return;
+                *hook->original=original;
+                hook->types=method_getTypeEncoding(method);
+            }
+            for (NSUInteger i=0;i<sizeof(hooks)/sizeof(*hooks);i++) {
+                LAHook *hook=&hooks[i];
+                class_replaceMethod(hook->cls,hook->sel,hook->imp,hook->types);
+            }
+        });
+    }
 }

@@ -176,43 +176,72 @@ def check_clang_syntax() -> None:
 
 
 def check_alert_lifecycle() -> None:
-    with open(os.path.join(ROOT, "Sources", "Tweak.m"), encoding="utf-8") as fp:
-        src = fp.read()
-    assert "@selector(viewDidAppear:)" not in src, "Late masking can flash the stock alert"
-    assert not re.search(r"\bwindow\s+(?:addSubview|insertSubview):|\broot\.hidden\s*=", src), (
-        "Do not mount on UIWindow or hide the stock controller's root view"
-    )
-    assert "alert.presentationController.containerView" in src
-    assert "presentViewController:animated:completion:" not in src and "gPresent" not in src
-    assert "dismissViewControllerAnimated:" not in src and "handler(action)" not in src, (
-        "Selection must return to UIKit with the original action"
-    )
-    init = src.split("static void LiquidAlertInit(void)", 1)[1]
-    hooks = init.index("LAReplace(")
-    assert 'strcmp(process,"SpringBoard")==0' in init[:hooks]
-    assert 'isEqualToString:@"com.apple.springboard"' in init[:hooks]
-    assert "dispatch_once(&once" in init[:hooks]
-    desktop = init.split("if (desktop) {", 1)[1].split("gAppLayout=", 1)[0]
-    assert desktop.count("LAReplace(") == 1 and "LAReplace(sb,layout,(IMP)LADesktopDidLayout)" in desktop
-    assert 'objc_getClass("_SBAlertController")' in desktop and "return; // Never install" in desktop
-    assert "!config.desktopAppearance" in desktop.split("LAReplace(", 1)[0]
-    desktop_layout = src.split("static void LADesktopDidLayout(", 1)[1].split("static void LAWillAppear(", 1)[0]
-    assert "gDesktopLayout)(alert,sel);" in desktop_layout and "config.desktopAppearance && LADesktopAlertAllowed(alert)" in desktop_layout
-    assert not re.search(r"captureBackdrop|nativeMask|addSubview|kPane|LANativeActionSelector", desktop_layout)
-    allow = src.split("static BOOL LADesktopAlertAllowed(", 1)[1].split("static void LAAppDidLayout(", 1)[0]
-    for required in ('object_getClass(alert)!=controller', 'object_getClass(item)!=itemClass',
-                     'strcmp(ivar_getTypeEncoding(field),@encode(pid_t))', 'origin>0 && origin==getpid()'):
-        assert required in allow, f"Missing desktop allowlist guard: {required}"
-    assert "candidate) return nil" in src, "Ambiguous native card must be left alone"
-    assert "!alert.textFields.count && LACommonEligible(alert,config)" in src, "No overlay for native inputs"
-    with open(os.path.join(ROOT, "Prefs", "Resources", "Root.plist"), "rb") as fp:
-        items = plistlib.load(fp)["items"]
-    assert [i["default"] for i in items if i.get("key") == "DesktopAppearance"] == [False]
-    assert sum(i.get("action") == "previewInput:" for i in items) == 1
-    with open(os.path.join(ROOT, "Sources", "LiquidAlertConfig.h"), encoding="utf-8") as fp:
-        assert re.search(r"^#define LA_DEFAULT_DESKTOP_APPEARANCE NO$", fp.read(), re.M)
-    print("[OK] Alert lifecycle: native presentation preserved, desktop opt-in and isolated, input fallback guarded")
+    root = Path(ROOT)
+    src = (root / "Sources/Tweak.m").read_text()
 
+    def section(start, end):
+        return src.split(start, 1)[1].split(end, 1)[0]
+
+    selectors = {"viewDidLoad", "viewWillAppear:", "viewDidAppear:", "viewDidLayoutSubviews",
+                 "viewWillDisappear:", "viewDidDisappear:", "traitCollectionDidChange:",
+                 "preferredContentSizeDidChangeForChildContentContainer:", "addAction:",
+                 "addTextFieldWithConfigurationHandler:", "setTitle:", "setMessage:",
+                 "setPreferredAction:", "actionWithTitle:style:handler:", "setEnabled:"}
+    init = src.split("static void LiquidAlertInit(void)", 1)[1]
+    assert selectors <= set(re.findall(r"@selector\((\w+:?(?:\w+:)*)\)", init))
+    assert 'strcmp(process,"SpringBoard")==0' in init
+    assert 'isEqualToString:@"com.apple.springboard"' in init
+    assert init.index("LA_KEY_DESKTOP_APPEARANCE") < init.index("class_replaceMethod(")
+    assert "dispatch_once(&once" in init
+    assert init.index("*hook->original=original;") < init.index("class_replaceMethod(")
+    assert "presentViewController:animated:completion:" not in src and not re.search(r"\bgPresent\b", src)
+    assert "origin==getpid()" not in src
+    assert 'strncmp(name,"sharingd",sizeof(name))==0' in src
+    assert 'LAReadObject(item,"extensionIdentifier")' in src
+
+    mount = section("static LAPane *LAApplyPresentation(", "static void LAQueueRefresh(")
+    for required in ("alert.presentationController.containerView ?: root.superview",
+                     "[host isKindOfClass:UIWindow.class]", "pane.window!=host.window",
+                     "[NSLayoutConstraint activateConstraints:pane.hostConstraints]",
+                     "[host bringSubviewToFront:pane]"):
+        assert required in mount, required
+    assert mount.index("[host addSubview:pane]") < mount.index("root.hidden=YES")
+    assert mount.index("[pane mountInputs:inputs]") < mount.index("root.hidden=YES")
+    for start, end, imp in (("LAWillAppear", "LADidAppear", "gWillAppear"),
+                             ("LADidAppear", "LADidLayout", "gDidAppear"),
+                             ("LADidLayout", "LAWillDisappear", "gDidLayout")):
+        body = section("static void " + start + "(", "static void " + end + "(")
+        assert body.index(imp) < body.index("LAApplyPresentation(")
+    refresh = section("static void LAQueueRefresh(", "static void LADidLoad(")
+    assert "dispatch_async(dispatch_get_main_queue()" in refresh
+    assert "objc_getAssociatedObject(current,&kPresentation)!=state" in refresh
+    leaving = section("static void LAWillDisappear(", "static void LADidDisappear(")
+    assert leaving.index("pane.closing=YES") < leaving.index("gWillDisappear")
+    left = section("static void LADidDisappear(", "static void LAContentChanged(")
+    assert left.index("gDidDisappear") < left.index("LAShowNative(alert)")
+    restore = section("static void LAShowNative(", "static LAPane *LAApplyPresentation(")
+    assert "[pane restoreInputs]" in restore and "root.hidden=pane.rootHidden" in restore
+    assert "root.alpha=pane.rootAlpha" in restore and "[pane removeFromSuperview]" in restore
+
+    for required in ("static const CGFloat LACardWidth = 328.0;", "[alert.textFields copy]",
+                     "[self.fieldStack addArrangedSubview:field]", "[parent insertArrangedSubview:field",
+                     "[NSLayoutConstraint deactivateConstraints:saved.constraints]", "constraint.active=YES",
+                     "keyboardLayoutGuide.layoutFrame", "UIKeyboardWillChangeFrameNotification",
+                     "[first becomeFirstResponder]", "UIAlertControllerStyleActionSheet",
+                     "state.handler=handler", "[button sendActionsForControlEvents:UIControlEventTouchUpInside]"):
+        assert required in src, required
+    assert src.count("forControlEvents:UIControlEventEditingDidEndOnExit]") == 2
+    choose = section("- (void)choose:(LAButton *)button {", "- (void)fieldDidEndOnExit:")
+    assert choose.index("self.closing=YES") < choose.index("[self endEditing:YES]") < choose.index("objc_msgSend")
+    assert "else {\n        LAActionHandler handler=[state.handler copy];" in choose
+    assert "completion:^{ if (handler) handler(action); }" in choose
+
+    plist = plistlib.loads((root / "Prefs/Resources/Root.plist").read_bytes())["items"]
+    assert [i["default"] for i in plist if i.get("key") == "DesktopAppearance"] == [False]
+    assert sum(i.get("action") == "previewInput:" for i in plist) == 1
+    assert re.search(r"^#define LA_DEFAULT_DESKTOP_APPEARANCE NO$",
+                     (root / "Sources/LiquidAlertConfig.h").read_text(), re.M)
+    print("[OK] Alert lifecycle: multi-stage mount, native input/action forwarding, queued refresh and teardown")
 
 def main() -> None:
     check_c99_forward_decls()

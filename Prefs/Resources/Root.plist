@@ -10,7 +10,7 @@
             <key>label</key>
             <string>总开关</string>
             <key>footerText</key>
-            <string>作用于可识别的原生居中弹窗。不影响底部菜单与 App 自绘弹窗。桌面实验样式默认关闭；开启后需手动重载桌面才会生效。</string>
+            <string>作用于符合条件的原生弹窗和 iPhone 操作菜单，不影响 App 自绘弹窗。桌面实验样式默认关闭；开启后需手动重载桌面才会生效。</string>
         </dict>
         <dict>
             <key>cell</key>
