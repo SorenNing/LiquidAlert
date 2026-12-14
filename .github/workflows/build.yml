@@ -12,10 +12,18 @@ on:
           - all
           - arm64
           - arm64e
+      runner:
+        description: "macOS runner (Intel alternative for ARM runner capacity issues)"
+        required: false
+        default: macos-26-intel
+        type: choice
+        options:
+          - macos-26-intel
+          - macos-latest
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
