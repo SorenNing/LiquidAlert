@@ -99,6 +99,7 @@ def build_variant(arch: str, dist_dir: str) -> dict:
         f"-F{stub_fw_dir}",
         "-framework", "Foundation",
         "-framework", "UIKit",
+        "-framework", "CoreGraphics",  # CGRectZero in the diagnostic report view.
         "-framework", "Preferences",
         "-o", prefs_out,
     ] + prefs_sources)

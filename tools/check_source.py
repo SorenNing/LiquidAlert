@@ -339,6 +339,9 @@ def check_native_routes() -> None:
     assert "readDataUpToLength:LA_DESKTOP_DIAGNOSTICS_MAX_BYTES+1" in settings
     assert "[self.navigationController pushViewController:controller animated:YES]" in settings
     assert settings.count("UIPasteboard.generalPasteboard.string=self.report;") == 1
+    build = (root / "tools/build.py").read_text()
+    prefs_link = build.split('"-bundle",', 1)[1].split("] + prefs_sources)", 1)[0]
+    assert '"-framework", "CoreGraphics",' in prefs_link, "Settings bundle must link CoreGraphics for CGRectZero"
     print("[OK] Structured native backdrop, reversible teardown and opt-in on-device route diagnostics")
 
 
