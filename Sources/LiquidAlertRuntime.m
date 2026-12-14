@@ -1,3 +1,4 @@
+#import <math.h>
 #import "LiquidAlertRuntime.h"
 #import <dlfcn.h>
 #import <notify.h>
@@ -17,16 +18,16 @@ static void LAApplyLibSandyOnce(void);
 static LAConfig LADefaultConfig(void) {
     LAConfig cfg;
     cfg.enabled = LA_DEFAULT_ENABLED;
-    cfg.desktopAppearance = LA_DEFAULT_DESKTOP_APPEARANCE;
     cfg.desktopDiagnostics = LA_DEFAULT_DESKTOP_DIAGNOSTICS;
     cfg.springMotion = LA_DEFAULT_SPRING_MOTION;
     cfg.capsuleButtons = LA_DEFAULT_CAPSULE_BUTTONS;
-    cfg.destructiveFill = LA_DEFAULT_DESTRUCTIVE_FILL;
     cfg.cornerRadius = LA_DEFAULT_CORNER_RADIUS;
+    cfg.rimGlow = cfg.rimShade = cfg.cardShadow = LA_DEFAULT_GLASS_GAIN;
     return cfg;
 }
 
 static float LAClampFloat(float v, float lo, float hi) {
+    if (isnan(v)) return lo;
     if (v < lo) return lo;
     if (v > hi) return hi;
     return v;
@@ -38,9 +39,6 @@ static void LAApplyDictToConfig(NSDictionary *dict, LAConfig *cfg) {
     if ((v = dict[LA_KEY_ENABLED]) != nil && [v respondsToSelector:@selector(boolValue)]) {
         cfg->enabled = [v boolValue];
     }
-    if ((v = dict[LA_KEY_DESKTOP_APPEARANCE]) != nil && [v respondsToSelector:@selector(boolValue)]) {
-        cfg->desktopAppearance = [v boolValue];
-    }
     if ((v = dict[LA_KEY_DESKTOP_DIAGNOSTICS]) != nil && [v respondsToSelector:@selector(boolValue)]) {
         cfg->desktopDiagnostics = [v boolValue];
     }
@@ -50,8 +48,14 @@ static void LAApplyDictToConfig(NSDictionary *dict, LAConfig *cfg) {
     if ((v = dict[LA_KEY_CAPSULE_BUTTONS]) != nil && [v respondsToSelector:@selector(boolValue)]) {
         cfg->capsuleButtons = [v boolValue];
     }
-    if ((v = dict[LA_KEY_DESTRUCTIVE_FILL]) != nil && [v respondsToSelector:@selector(boolValue)]) {
-        cfg->destructiveFill = [v boolValue];
+    if ((v = dict[LA_KEY_RIM_GLOW]) != nil && [v respondsToSelector:@selector(floatValue)]) {
+        cfg->rimGlow = LAClampFloat([v floatValue], 0.0f, LA_MAX_GLASS_GAIN);
+    }
+    if ((v = dict[LA_KEY_RIM_SHADE]) != nil && [v respondsToSelector:@selector(floatValue)]) {
+        cfg->rimShade = LAClampFloat([v floatValue], 0.0f, LA_MAX_GLASS_GAIN);
+    }
+    if ((v = dict[LA_KEY_CARD_SHADOW]) != nil && [v respondsToSelector:@selector(floatValue)]) {
+        cfg->cardShadow = LAClampFloat([v floatValue], 0.0f, LA_MAX_GLASS_GAIN);
     }
     if ((v = dict[LA_KEY_CORNER_RADIUS]) != nil && [v respondsToSelector:@selector(floatValue)]) {
         cfg->cornerRadius = LAClampFloat([v floatValue], 18.0f, 44.0f);

@@ -16,6 +16,13 @@ int main(void) {
     assert(LAGPSampleRim(top,1).glow>LAGPSampleRim(top,0).glow);
     assert(LAGPSampleRim(side,1).shade>LAGPSampleRim(side,0).shade);
     assert(LAGPSampleRim(side,1).glow==0);
+    for (unsigned byte=0;byte<256;byte++) {
+        const uint8_t base=(uint8_t)byte;
+        assert(LAGPBoostByte(base,0)==0);
+        assert(LAGPBoostByte(base,1)==base);
+        assert(LAGPBoostByte(base,3)==(byte>85 ? 255 : 3*byte));
+        assert(LAGPBoostByte(base,0.5)==(byte+1)/2);
+    }
     size_t cases=0;
     for (int y=-95;y<=95;y++) for (int x=-185;x<=185;x++) {
         LAGPRimPoint p=LAGPRim(x+0.125,y+0.125,164,72.5,34);

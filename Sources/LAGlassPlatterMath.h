@@ -17,6 +17,10 @@
 typedef struct { double distance, nx, ny; } LAGPRimPoint;
 typedef struct { uint8_t shade, glow; } LAGPRimBytes;
 
+static inline uint8_t LAGPBoostByte(uint8_t base, double gain) {
+    return (uint8_t)fmin(255, fmax(0, (double)base*gain)+0.5);
+}
+
 static inline double LAGPRadius(double w, double h, double r) {
     return fmax(0.0, fmin(r, fmin(w,h)*0.5));
 }

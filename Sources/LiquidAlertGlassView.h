@@ -7,11 +7,12 @@
 @interface LiquidAlertGlassView : UIView
 
 - (instancetype)initWithFrame:(CGRect)frame config:(LAConfig)config;
+- (void)updateAppearance:(LAConfig)config;
 @end
 
 // Decorative layers only; leaves the native view tree and interaction untouched.
 @interface LAGlassPlatterChrome : NSObject
-- (void)applyToView:(UIView *)view body:(CGRect)body radius:(CGFloat)radius dark:(BOOL)dark;
+- (void)applyToView:(UIView *)view body:(CGRect)body radius:(CGFloat)radius dark:(BOOL)dark config:(LAConfig)config;
 - (void)detach;
 @end
 

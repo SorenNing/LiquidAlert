@@ -113,12 +113,13 @@ def check_glass_platter() -> None:
     for required in ('UIBlurEffectStyleSystemUltraThinMaterialDark', 'UIBlurEffectStyleSystemUltraThinMaterialLight',
                      '@"plusL"', 'LAGPSampleRim', 'shadowPath', 'NSCache'):
         assert required in renderer, required
-    assert "[style.chrome applyToView:view body:view.bounds radius:radius dark:dark]" in hooks
+    assert "[style.chrome applyToView:view body:view.bounds radius:radius dark:dark config:config]" in hooks
     assert "[style.chrome detach]" in hooks
     with (root / "Prefs/Resources/Root.plist").open("rb") as fp:
         keys = {item.get("key") for item in plistlib.load(fp)["items"]}
     assert {"BlurRadius", "TintStrength", "BendDepth"}.isdisjoint(keys)
-    assert "CornerRadius" in keys
+    assert {"CornerRadius", "RimGlow", "RimShade", "CardShadow"} <= keys
+    assert {"DesktopAppearance", "DestructiveFill", "BorderWidth"}.isdisjoint(keys)
     for name in ("LICENSE-GlassDialog", "LICENSE-GlassPlatter", "NOTICE-GlassPlatter"):
         assert (root / name).is_file() and name in builder
     cc = shutil.which("cc") or shutil.which("clang")
@@ -191,7 +192,7 @@ def check_alert_lifecycle() -> None:
     assert selectors <= set(re.findall(r"@selector\((\w+:?(?:\w+:)*)\)", init))
     assert 'strcmp(process,"SpringBoard")==0' in init
     assert 'isEqualToString:@"com.apple.springboard"' in init
-    assert init.index("LA_KEY_DESKTOP_APPEARANCE") < init.index("class_replaceMethod(")
+    assert "LA_KEY_DESKTOP_APPEARANCE" not in src and "desktopAppearance" not in src
     assert "dispatch_once(&once" in init
     assert init.index("*hook->original=original;") < init.index("class_replaceMethod(")
     assert "presentViewController:animated:completion:" not in src and not re.search(r"\bgPresent\b", src)
@@ -237,11 +238,34 @@ def check_alert_lifecycle() -> None:
     assert "completion:^{ if (handler) handler(action); }" in choose
 
     plist = plistlib.loads((root / "Prefs/Resources/Root.plist").read_bytes())["items"]
-    assert [i["default"] for i in plist if i.get("key") == "DesktopAppearance"] == [False]
     assert sum(i.get("action") == "previewInput:" for i in plist) == 1
-    assert re.search(r"^#define LA_DEFAULT_DESKTOP_APPEARANCE NO$",
-                     (root / "Sources/LiquidAlertConfig.h").read_text(), re.M)
     print("[OK] Alert lifecycle: multi-stage mount, native input/action forwarding, queued refresh and teardown")
+
+
+def check_custom_appearance() -> None:
+    root = Path(ROOT)
+    src = (root / "Sources/Tweak.m").read_text()
+    runtime = (root / "Sources/LiquidAlertRuntime.m").read_text()
+    renderer = (root / "Sources/LiquidAlertGlassView.m").read_text()
+    prefs = plistlib.loads((root / "Prefs/Resources/Root.plist").read_bytes())["items"]
+    settings = {item.get("key"): item for item in prefs}
+    for key, field in (("RimGlow", "rimGlow"), ("RimShade", "rimShade"), ("CardShadow", "cardShadow")):
+        row = settings[key]
+        assert (row["cell"], row["min"], row["default"], row["max"]) == ("PSSliderCell", 0, 1, 3)
+        assert f"cfg->{field} = LAClampFloat" in runtime
+        assert f"config.{field}" in renderer
+    assert "LA_GP_SHADOW_OPACITY*config.cardShadow" in renderer
+    assert "LAGPBoostByte(p.shade,shadeGain)" in renderer and "LAGPBoostByte(p.glow,glowGain)" in renderer
+    assert "[saved.capsule removeFromSuperview]" in src and "saved.capsule.userInteractionEnabled=NO" in src
+    assert "applyToView:saved.capsule body:body radius:radius dark:dark config:self.config" in src
+    buttons = src.split("- (void)rebuildContent {", 1)[1].split("- (void)mountInputs:", 1)[0]
+    assert "LASystemActionOrder(actions,labels,root," in buttons and "LASystemActionTextColor(" in buttons
+    assert buttons.count("button.backgroundColor=") == 1 and "colorWithRed:" not in buttons
+    assert "else row+=i*(LAButtonHeight+LAButtonSpacing);" in src
+    assert "[alert dismissViewControllerAnimated:YES completion:^{ if (handler) handler(action); }]" in src
+    common = src.split("static const char *LACommonBlockReason(", 1)[1].split("static const char *LAOverlayBlockReason(", 1)[0]
+    assert 'if (!config.enabled) return "disabled";' in common and "LARequiresStockUI(alert)" in common
+    print("[OK] Independent optical sliders, input capsules, UIKit button colors/order and unified master switch")
 
 
 def check_native_routes() -> None:
@@ -278,6 +302,7 @@ def main() -> None:
     check_c99_forward_decls()
     check_alert_lifecycle()
     check_native_routes()
+    check_custom_appearance()
     check_plists()
     check_preferences_stub()
     check_glass_platter()

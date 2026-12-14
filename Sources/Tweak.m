@@ -19,6 +19,9 @@ static IMP gContentSizeChanged, gTraitsChanged, gAddAction, gAddField, gSetTitle
 static IMP gActionFactory, gSetEnabled;
 static BOOL gDesktop;
 
+static id LAReadObject(id object, const char *method);
+static UIView *LAFindUniqueView(UIView *root, Class cls);
+
 @class LAButton;
 @interface LAActionState : NSObject
 @property(nonatomic,copy) LAActionHandler handler;
@@ -57,6 +60,78 @@ static SEL LANativeActionSelector(UIAlertController *alert) {
 }
 @end
 
+// Read the existing UIKit action labels. Never infer action identity from index
+// or color: a visual mapping is accepted only when each title is unique.
+static NSString *LAActionLabelTitle(UILabel *label) {
+    return label.attributedText.string ?: label.text;
+}
+
+static NSDictionary<NSString *,UILabel *> *LANativeActionLabels(UIView *root) {
+    UIView *sequence=LAFindUniqueView(root,objc_getClass("_UIInterfaceActionRepresentationsSequenceView"));
+    if (!sequence) return @{};
+    NSMutableArray<UIView *> *pending=[NSMutableArray arrayWithObject:sequence];
+    NSMutableDictionary<NSString *,UILabel *> *labels=[NSMutableDictionary new];
+    NSMutableSet<NSString *> *ambiguous=[NSMutableSet new];
+    for (NSUInteger i=0;i<pending.count;i++) {
+        UIView *view=pending[i];
+        if (view.hidden || view.alpha<=0.01) continue;
+        if ([view isKindOfClass:UILabel.class]) {
+            UILabel *label=(UILabel *)view;
+            NSString *title=LAActionLabelTitle(label);
+            if (!title.length || [ambiguous containsObject:title]) continue;
+            if (labels[title]) {
+                [labels removeObjectForKey:title];
+                [ambiguous addObject:title];
+            } else labels[title]=label;
+            continue;
+        }
+        if (pending.count+view.subviews.count>192) return @{};
+        [pending addObjectsFromArray:view.subviews];
+    }
+    return labels;
+}
+
+static NSArray<UIAlertAction *> *LASystemActionOrder(NSArray<UIAlertAction *> *actions,
+    NSDictionary<NSString *,UILabel *> *labels, UIView *root, BOOL rtl) {
+    if (actions.count<2) return actions;
+    NSMutableDictionary<NSString *,NSValue *> *positions=[NSMutableDictionary new];
+    CGFloat minY=CGFLOAT_MAX, maxY=-CGFLOAT_MAX;
+    for (UIAlertAction *action in actions) {
+        UILabel *label=labels[action.title];
+        if (!label || positions[action.title] || CGRectIsEmpty(label.bounds)) return actions;
+        CGPoint point=[label convertPoint:CGPointMake(CGRectGetMidX(label.bounds),CGRectGetMidY(label.bounds)) toView:root];
+        if (!isfinite(point.x) || !isfinite(point.y)) return actions;
+        positions[action.title]=[NSValue valueWithCGPoint:point];
+        minY=MIN(minY,point.y); maxY=MAX(maxY,point.y);
+    }
+    BOOL horizontal=maxY-minY<5;
+    CGFloat prior=0;
+    NSArray<UIAlertAction *> *ordered=[actions sortedArrayUsingComparator:^NSComparisonResult(UIAlertAction *a,UIAlertAction *b) {
+        CGPoint pa=[positions[a.title] CGPointValue], pb=[positions[b.title] CGPointValue];
+        CGFloat av=horizontal ? (rtl ? -pa.x : pa.x) : pa.y;
+        CGFloat bv=horizontal ? (rtl ? -pb.x : pb.x) : pb.y;
+        return av<bv ? NSOrderedAscending : (av>bv ? NSOrderedDescending : NSOrderedSame);
+    }];
+    for (NSUInteger i=0;i<ordered.count;i++) {
+        CGPoint point=[positions[ordered[i].title] CGPointValue];
+        CGFloat axis=horizontal ? (rtl ? -point.x : point.x) : point.y;
+        if (i && axis-prior<5) return actions;
+        prior=axis;
+    }
+    return ordered;
+}
+
+static UIColor *LASystemActionTextColor(UIAlertAction *action, UILabel *native, UIView *root) {
+    id color=LAReadObject(action,"_titleTextColor");
+    if (![color isKindOfClass:UIColor.class]) color=LAReadObject(action,"titleTextColor");
+    if ([color isKindOfClass:UIColor.class]) return color;
+    NSAttributedString *title=native.attributedText;
+    color=title.length ? [title attribute:NSForegroundColorAttributeName atIndex:0 effectiveRange:NULL] : nil;
+    if ([color isKindOfClass:UIColor.class]) return color;
+    if (native.textColor) return native.textColor;
+    return action.style==UIAlertActionStyleDestructive ? UIColor.systemRedColor : (root.tintColor ?: UIColor.systemBlueColor);
+}
+
 // Keep the original UITextField, delegate, targets and text. Save the original
 // hierarchy/constraints so cancel or reuse cannot leave a field detached.
 @interface LAFieldPlacement : NSObject
@@ -68,8 +143,8 @@ static SEL LANativeActionSelector(UIAlertController *alert) {
 @property(nonatomic) BOOL arranged;
 @property(nonatomic) NSUInteger arrangedIndex;
 @property(nonatomic,strong) NSLayoutConstraint *glassHeight;
-@property(nonatomic) CGFloat cornerRadius;
-@property(nonatomic,copy) CALayerCornerCurve cornerCurve;
+@property(nonatomic,strong) UIView *capsule;
+@property(nonatomic,strong) LAGlassPlatterChrome *chrome;
 @property(nonatomic,copy) NSArray<NSLayoutConstraint *> *constraints;
 @end
 @implementation LAFieldPlacement
@@ -88,8 +163,6 @@ static NSArray<LAFieldPlacement *> *LAInputPlacements(UIAlertController *alert, 
             saved.arrangedIndex=[((UIStackView *)parent).arrangedSubviews indexOfObjectIdenticalTo:field];
             saved.arranged=saved.arrangedIndex!=NSNotFound;
         }
-        saved.cornerRadius=field.layer.cornerRadius;
-        saved.cornerCurve=field.layer.cornerCurve;
         saved.frame=field.frame; saved.translatesMask=field.translatesAutoresizingMaskIntoConstraints;
         NSMutableArray *active=[NSMutableArray new];
         for (UIView *owner=field;owner;owner=owner.superview) {
@@ -175,7 +248,6 @@ static const CGFloat LAButtonSpacing = 10.0;
 
 - (void)rebuildContent {
     UIAlertController *alert=self.alert;
-    LAConfig config=self.config;
     self.overrideUserInterfaceStyle=alert.traitCollection.userInterfaceStyle;
     BOOL dark=alert.traitCollection.userInterfaceStyle==UIUserInterfaceStyleDark;
     UIColor *ink=dark ? UIColor.whiteColor : [UIColor colorWithWhite:23.0/255 alpha:1];
@@ -184,10 +256,10 @@ static const CGFloat LAButtonSpacing = 10.0;
         if (state.button==button) state.button=nil;
         [button removeFromSuperview];
     }
-    NSArray *labels=@[_heading,_body];
+    NSArray<UILabel *> *textLabels=@[_heading,_body];
     NSArray *texts=@[alert.title ?: @"",alert.message ?: @""];
-    for (NSUInteger i=0;i<labels.count;i++) {
-        UILabel *label=labels[i];
+    for (NSUInteger i=0;i<textLabels.count;i++) {
+        UILabel *label=textLabels[i];
         NSMutableParagraphStyle *p=[NSMutableParagraphStyle new];
         p.minimumLineHeight=p.maximumLineHeight=i==0 ? 22 : 20;
         p.lineBreakMode=NSLineBreakByWordWrapping;
@@ -198,20 +270,16 @@ static const CGFloat LAButtonSpacing = 10.0;
             NSFontAttributeName:[UIFont systemFontOfSize:i==0 ? 17 : 15 weight:i==0 ? UIFontWeightSemibold : UIFontWeightRegular],
             NSForegroundColorAttributeName:[ink colorWithAlphaComponent:i==0 ? 1 : 0.70], NSParagraphStyleAttributeName:p }];
     }
-    // Logical order: cancel first, preferred (or last non-cancel) trailing.
+    UIView *root=alert.viewIfLoaded;
     NSArray<UIAlertAction *> *actions=alert.actions;
-    UIAlertAction *primary=alert.preferredAction;
-    if (!primary) for (UIAlertAction *action in actions.reverseObjectEnumerator) if (action.style!=UIAlertActionStyleCancel) { primary=action; break; }
-    if (primary.style==UIAlertActionStyleCancel) primary=nil;
-    NSMutableArray<UIAlertAction *> *ordered=[NSMutableArray new];
-    if (!self.actionSheet) {
-        for (UIAlertAction *action in actions) if (action.style==UIAlertActionStyleCancel) [ordered addObject:action];
-        for (UIAlertAction *action in actions) if (action.style!=UIAlertActionStyleCancel && action!=primary) [ordered addObject:action];
-        if (primary) [ordered addObject:primary];
-    } else {
-        for (UIAlertAction *action in actions) if (action.style!=UIAlertActionStyleCancel) [ordered addObject:action];
-        for (UIAlertAction *action in actions) if (action.style==UIAlertActionStyleCancel) [ordered addObject:action];
+    NSDictionary<NSString *,UILabel *> *labels=LANativeActionLabels(root);
+    NSMutableSet<NSString *> *titles=[NSMutableSet new], *duplicates=[NSMutableSet new];
+    for (UIAlertAction *action in actions) {
+        if ([titles containsObject:action.title]) [duplicates addObject:action.title];
+        [titles addObject:action.title];
     }
+    NSArray<UIAlertAction *> *ordered=LASystemActionOrder(actions,labels,root,
+        root.effectiveUserInterfaceLayoutDirection==UIUserInterfaceLayoutDirectionRightToLeft);
     NSMutableArray *buttons=[NSMutableArray new];
     for (UIAlertAction *action in ordered) {
         LAButton *button=[LAButton buttonWithType:UIButtonTypeCustom];
@@ -222,17 +290,9 @@ static const CGFloat LAButtonSpacing = 10.0;
         button.titleLabel.font=[UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
         button.titleLabel.lineBreakMode=NSLineBreakByTruncatingTail;
         [button setTitle:action.title forState:UIControlStateNormal];
-        UIColor *fg=ink;
         button.backgroundColor=[ink colorWithAlphaComponent:0.10];
-        if (action.style==UIAlertActionStyleDestructive) {
-            UIColor *red=[UIColor colorWithRed:1 green:(dark?66:56)/255.0 blue:(dark?69:60)/255.0 alpha:1];
-            fg=config.destructiveFill ? UIColor.whiteColor : red;
-            if (config.destructiveFill) button.backgroundColor=red;
-        } else if (action==primary) {
-            fg=UIColor.whiteColor;
-            button.backgroundColor=[UIColor colorWithRed:0 green:(dark?145:136)/255.0 blue:1 alpha:1];
-        }
-        [button setTitleColor:fg forState:UIControlStateNormal];
+        UILabel *native=[duplicates containsObject:action.title] ? nil : labels[action.title];
+        [button setTitleColor:LASystemActionTextColor(action,native,root) forState:UIControlStateNormal];
         button.layer.cornerRadius=LAButtonHeight/2;
         button.clipsToBounds=YES;
         [button addTarget:self action:@selector(choose:) forControlEvents:UIControlEventTouchUpInside];
@@ -255,8 +315,12 @@ static const CGFloat LAButtonSpacing = 10.0;
         UITextField *field=saved.field;
         [NSLayoutConstraint deactivateConstraints:saved.constraints];
         if (saved.arranged) [((UIStackView *)saved.parent) removeArrangedSubview:field];
-        field.layer.cornerRadius=22;
-        field.layer.cornerCurve=kCACornerCurveContinuous;
+        saved.capsule=[UIView new];
+        saved.capsule.userInteractionEnabled=NO;
+        saved.capsule.accessibilityElementsHidden=YES;
+        saved.capsule.layer.cornerCurve=kCACornerCurveContinuous;
+        saved.chrome=[LAGlassPlatterChrome new];
+        [self.scroll insertSubview:saved.capsule belowSubview:self.fieldStack];
         field.translatesAutoresizingMaskIntoConstraints=NO;
         [self.fieldStack addArrangedSubview:field];
         [field addTarget:self action:@selector(fieldDidEndOnExit:) forControlEvents:UIControlEventEditingDidEndOnExit];
@@ -279,6 +343,8 @@ static const CGFloat LAButtonSpacing = 10.0;
     for (LAFieldPlacement *saved in ordered) {
         UITextField *field=saved.field;
         [field removeTarget:self action:@selector(fieldDidEndOnExit:) forControlEvents:UIControlEventEditingDidEndOnExit];
+        [saved.chrome detach];
+        [saved.capsule removeFromSuperview];
         saved.glassHeight.active=NO;
         if (field.superview!=self.fieldStack) continue;
         [self.fieldStack removeArrangedSubview:field];
@@ -289,8 +355,6 @@ static const CGFloat LAButtonSpacing = 10.0;
         } else if (saved.parent) {
             [saved.parent insertSubview:field atIndex:MIN(saved.index,saved.parent.subviews.count)];
         }
-        field.layer.cornerRadius=saved.cornerRadius;
-        field.layer.cornerCurve=saved.cornerCurve;
         field.translatesAutoresizingMaskIntoConstraints=saved.translatesMask;
         field.frame=saved.frame;
     }
@@ -356,34 +420,11 @@ static const CGFloat LAButtonSpacing = 10.0;
         } else self.fieldStack.frame=CGRectZero;
     }
     NSUInteger count=self.buttons.count;
-    if (self.actionSheet && count) {
-        if (y>23) y+=26;
-        NSUInteger firstCancel=0;
-        while (firstCancel<count && self.buttons[firstCancel].nativeAction.style!=UIAlertActionStyleCancel) {
-            self.buttons[firstCancel++].frame=CGRectMake(14,y,buttonWidth,LAButtonHeight);
-            y+=LAButtonHeight+LAButtonSpacing;
-        }
-        if (firstCancel>0 && firstCancel<count) y+=8;
-        NSUInteger cancels=count-firstCancel;
-        BOOL sideBySide=cancels==2;
-        CGFloat half=(buttonWidth-LAButtonSpacing)/2;
-        if (sideBySide) {
-            for (NSUInteger i=firstCancel;i<count;i++) {
-                if ([self.buttons[i] sizeThatFits:CGSizeMake(CGFLOAT_MAX,LAButtonHeight)].width+40>half) sideBySide=NO;
-            }
-        }
-        BOOL rtl=self.effectiveUserInterfaceLayoutDirection==UIUserInterfaceLayoutDirectionRightToLeft;
-        for (NSUInteger i=firstCancel;i<count;i++) {
-            CGFloat x=sideBySide && ((i>firstCancel)!=rtl) ? 14+half+LAButtonSpacing : 14;
-            self.buttons[i].frame=CGRectMake(x,y,sideBySide ? half : buttonWidth,LAButtonHeight);
-            if (!sideBySide || i+1==count) y+=LAButtonHeight+LAButtonSpacing;
-        }
-        y-=LAButtonSpacing;
-    } else if (count) {
+    if (count) {
         if (y>23) y+=26;
         CGFloat available=buttonWidth-LAButtonSpacing;
         CGFloat leading=available*0.5;
-        BOOL horizontal=count==2;
+        BOOL horizontal=count==2 && !self.actionSheet && available>0;
         if (horizontal) {
             CGFloat a=ceil([self.buttons[0] sizeThatFits:CGSizeMake(CGFLOAT_MAX,LAButtonHeight)].width)+40;
             CGFloat b=ceil([self.buttons[1] sizeThatFits:CGSizeMake(CGFLOAT_MAX,LAButtonHeight)].width)+40;
@@ -397,7 +438,7 @@ static const CGFloat LAButtonSpacing = 10.0;
                 x+=i==0 ? 0 : leading+LAButtonSpacing;
                 width=i==0 ? leading : available-leading;
                 if (rtl) x=w-x-width;
-            } else row+=(count-1-i)*(LAButtonHeight+LAButtonSpacing);
+            } else row+=i*(LAButtonHeight+LAButtonSpacing);
             self.buttons[i].frame=CGRectMake(x,row,width,LAButtonHeight);
         }
         y+=LAButtonHeight+(horizontal ? 0 : (count-1)*(LAButtonHeight+LAButtonSpacing));
@@ -412,6 +453,23 @@ static const CGFloat LAButtonSpacing = 10.0;
     self.scroll.scrollEnabled=y>h;
     self.scroll.layer.cornerRadius=self.config.cornerRadius;
     self.scroll.clipsToBounds=YES;
+    if (self.inputs.count) {
+        [self.fieldStack layoutIfNeeded];
+        BOOL dark=self.traitCollection.userInterfaceStyle==UIUserInterfaceStyleDark;
+        for (LAFieldPlacement *saved in self.inputs) {
+            UITextField *field=saved.field;
+            saved.capsule.hidden=field.hidden || field.superview!=self.fieldStack || CGRectIsEmpty(field.bounds);
+            if (saved.capsule.hidden) continue;
+            // A little breathing room beside the original field; leave its
+            // editing rect, delegate, accessories and keyboard untouched.
+            saved.capsule.frame=CGRectInset([field convertRect:field.bounds toView:self.scroll],-10,0);
+            CGRect body=saved.capsule.bounds;
+            CGFloat radius=MIN(body.size.width,body.size.height)/2;
+            saved.capsule.layer.cornerRadius=radius;
+            saved.capsule.backgroundColor=[(dark ? UIColor.whiteColor : UIColor.blackColor) colorWithAlphaComponent:dark ? 0.13 : 0.09];
+            [saved.chrome applyToView:saved.capsule body:body radius:radius dark:dark config:self.config];
+        }
+    }
 }
 
 - (void)enter {
@@ -585,7 +643,7 @@ static void LAUpdateNativeCard(UIAlertController *alert, LAConfig config, BOOL p
     }
     style.appliedRadius=radius;
     if (view.layer.cornerRadius!=radius) view.layer.cornerRadius=radius;
-    [style.chrome applyToView:view body:view.bounds radius:radius dark:dark];
+    [style.chrome applyToView:view body:view.bounds radius:radius dark:dark config:config];
     [CATransaction commit];
     style.busy=NO;
 }
@@ -725,7 +783,7 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config) {
     if (!CGRectEqualToRect(parts.glass.frame,body)) parts.glass.frame=body;
     CGFloat radius=MIN(config.cornerRadius,MIN(body.size.width,body.size.height)/2.0);
     if (parts.glass.layer.cornerRadius!=radius) parts.glass.layer.cornerRadius=radius;
-    [parts.chrome applyToView:parts.decoration body:body radius:radius dark:dark];
+    [parts.chrome applyToView:parts.decoration body:body radius:radius dark:dark config:config];
     BOOL attached=parts.decoration.superview==parent && parts.decoration.window==backdrop.window;
     if (attached && !backdrop.hidden) backdrop.hidden=YES;
     [CATransaction commit];
@@ -770,7 +828,6 @@ static BOOL LARequiresStockUI(UIAlertController *alert) {
 
 static const char *LACommonBlockReason(UIAlertController *alert, LAConfig config) {
     if (!config.enabled) return "disabled";
-    if (gDesktop && !config.desktopAppearance) return "desktop-disabled";
     if (UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsReduceTransparencyEnabled() ||
         UIContentSizeCategoryIsAccessibilityCategory(alert.traitCollection.preferredContentSizeCategory)) return "accessibility";
     if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion>25) return "os-version";
@@ -896,6 +953,7 @@ static LAPane *LAApplyPresentation(UIAlertController *alert, BOOL animated, BOOL
             objc_setAssociatedObject(alert,&kPane,pane,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         } else if (rebuild) {
             pane.config=config;
+            [pane.glass updateAppearance:config];
             [pane rebuildContent];
         }
         BOOL moved=pane.superview!=host;
@@ -981,7 +1039,7 @@ static void LADidAppear(UIAlertController *alert, SEL sel, BOOL animated) {
     if (!NSThread.isMainThread) return;
     LAPresentation *state=LAEnsurePresentation(alert);
     if (!state.closing && alert.viewIfLoaded.window) state.active=YES;
-    LAPane *pane=LAApplyPresentation(alert,animated,NO);
+    LAPane *pane=LAApplyPresentation(alert,animated,YES);
     UITextField *first=alert.textFields.firstObject;
     if (pane.window && first && !first.isFirstResponder && [first isDescendantOfView:pane]) [first becomeFirstResponder];
 }
@@ -1069,11 +1127,6 @@ __attribute__((constructor)) static void LiquidAlertInit(void) {
         gDesktop=strcmp(process,"SpringBoard")==0;
         if (gDesktop!=[bundle.bundleIdentifier isEqualToString:@"com.apple.springboard"] ||
             ![bundle.bundlePath.pathExtension isEqualToString:@"app"]) return;
-        if (gDesktop) {
-            NSDictionary *prefs=[NSDictionary dictionaryWithContentsOfFile:LA_SNAPSHOT_PATH];
-            NSNumber *optIn=prefs[LA_KEY_DESKTOP_APPEARANCE];
-            if (![optIn isKindOfClass:NSNumber.class] || !optIn.boolValue) return;
-        }
         static dispatch_once_t once;
         dispatch_once(&once,^{
             Class alert=objc_getClass("UIAlertController"), action=objc_getClass("UIAlertAction");

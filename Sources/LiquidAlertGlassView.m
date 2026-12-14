@@ -21,7 +21,7 @@ static CGImageRef __attribute__((cf_returns_retained)) LAGPMakeImage(const uint8
     return image;
 }
 
-static NSArray *LAGPRimImages(CGSize size, CGRect body, CGFloat radius, CGFloat scale, BOOL dark, NSString *key) {
+static NSArray *LAGPRimImages(CGSize size, CGRect body, CGFloat radius, CGFloat scale, BOOL dark, CGFloat shadeGain, CGFloat glowGain, NSString *key) {
     static NSCache<NSString *,NSArray *> *cache;
     static dispatch_once_t once;
     dispatch_once(&once,^{ cache=[NSCache new]; cache.totalCostLimit=12*1024*1024; cache.countLimit=16; });
@@ -42,8 +42,8 @@ static NSArray *LAGPRimImages(CGSize size, CGRect body, CGFloat radius, CGFloat 
             if (fabs(dx)<hw-fmax(r,128) && fabs(dy)<hh-fmax(r,128)) continue;
             LAGPRimBytes p=LAGPSampleRim(LAGPRim(dx,dy,hw,hh,r),dark);
             size_t index=(y*w+x)*4;
-            shade[index+3]=p.shade;
-            glow[index]=glow[index+1]=glow[index+2]=glow[index+3]=p.glow;
+            shade[index+3]=LAGPBoostByte(p.shade,shadeGain);
+            glow[index]=glow[index+1]=glow[index+2]=glow[index+3]=LAGPBoostByte(p.glow,glowGain);
         }
     }
     CGImageRef a=LAGPMakeImage(shade,w,h,space), b=LAGPMakeImage(glow,w,h,space);
@@ -69,7 +69,6 @@ static NSArray *LAGPRimImages(CGSize size, CGRect body, CGFloat radius, CGFloat 
     _shade=[CALayer layer]; _glow=[CALayer layer]; _shadow=[CALayer layer];
     _glow.compositingFilter=@"plusL";
     _shadow.shadowColor=UIColor.blackColor.CGColor;
-    _shadow.shadowOpacity=LA_GP_SHADOW_OPACITY;
     _shadow.shadowOffset=CGSizeMake(0,LA_GP_SHADOW_OFFSET);
     _shadow.shadowRadius=LA_GP_SHADOW_SIGMA;
     return self;
@@ -86,7 +85,7 @@ static NSArray *LAGPRimImages(CGSize size, CGRect body, CGFloat radius, CGFloat 
     [_shade removeFromSuperlayer]; [_glow removeFromSuperlayer]; [_shadow removeFromSuperlayer];
 }
 
-- (void)applyToView:(UIView *)view body:(CGRect)body radius:(CGFloat)radius dark:(BOOL)dark {
+- (void)applyToView:(UIView *)view body:(CGRect)body radius:(CGFloat)radius dark:(BOOL)dark config:(LAConfig)config {
     if (CGRectIsEmpty(body) || CGRectIsInfinite(body) || !isfinite(radius)) { [self detach]; return; }
     UIWindow *window=view.window;
     CGFloat scale=MIN(3,MAX(1,view.traitCollection.displayScale ?: (window.screen.scale ?: UIScreen.mainScreen.scale)));
@@ -100,16 +99,18 @@ static NSArray *LAGPRimImages(CGSize size, CGRect body, CGFloat radius, CGFloat 
         }
     }
     CGRect local=CGRectOffset(body,-frame.origin.x,-frame.origin.y);
-    NSString *key=[NSString stringWithFormat:@"%.3f/%.3f/%.3f/%.3f/%.3f/%.3f/%.3f/%.3f/%d",
-                   frame.size.width,frame.size.height,local.origin.x,local.origin.y,local.size.width,local.size.height,radius,scale,dark];
+    NSString *key=[NSString stringWithFormat:@"%.3f/%.3f/%.3f/%.3f/%.3f/%.3f/%.3f/%.3f/%d/%.3f/%.3f",
+                   frame.size.width,frame.size.height,local.origin.x,local.origin.y,local.size.width,local.size.height,radius,scale,dark,config.rimShade,config.rimGlow];
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     if (self.shadow.superlayer!=view.layer) [view.layer insertSublayer:self.shadow atIndex:0];
     if (self.shade.superlayer!=view.layer) [view.layer addSublayer:self.shade];
     if (self.glow.superlayer!=view.layer) [view.layer addSublayer:self.glow];
     self.shade.frame=self.glow.frame=frame;
+    self.shadow.shadowOpacity=LA_GP_SHADOW_OPACITY*config.cardShadow;
     if (![self.key isEqualToString:key]) {
-        NSArray *images=LAGPRimImages(frame.size,local,radius,scale,dark,key);
+        NSArray *images=(config.rimGlow>0 || config.rimShade>0) ?
+            LAGPRimImages(frame.size,local,radius,scale,dark,config.rimShade,config.rimGlow,key) : nil;
         self.shade.contents=images.count==2 ? images[0] : nil;
         self.glow.contents=images.count==2 ? images[1] : nil;
         self.shade.contentsScale=self.glow.contentsScale=scale;
@@ -127,7 +128,7 @@ static NSArray *LAGPRimImages(CGSize size, CGRect body, CGFloat radius, CGFloat 
 @interface LiquidAlertGlassView ()
 @property(nonatomic,strong) UIVisualEffectView *platter;
 @property(nonatomic,strong) LAGlassPlatterChrome *chrome;
-@property(nonatomic) CGFloat radius;
+@property(nonatomic) LAConfig appearance;
 @property(nonatomic) BOOL dark;
 @end
 
@@ -136,7 +137,7 @@ static NSArray *LAGPRimImages(CGSize size, CGRect body, CGFloat radius, CGFloat 
     if (!(self=[super initWithFrame:frame])) return nil;
     self.userInteractionEnabled=NO;
     self.opaque=NO;
-    _radius=config.cornerRadius;
+    _appearance=config;
     _dark=self.traitCollection.userInterfaceStyle==UIUserInterfaceStyleDark;
     _platter=[[UIVisualEffectView alloc] initWithEffect:LAGlassPlatterMaterial(_dark)];
     _platter.userInteractionEnabled=NO;
@@ -146,20 +147,28 @@ static NSArray *LAGPRimImages(CGSize size, CGRect body, CGFloat radius, CGFloat 
     return self;
 }
 
+- (void)updateAppearance:(LAConfig)config {
+    LAConfig old=self.appearance;
+    if (old.cornerRadius==config.cornerRadius && old.rimGlow==config.rimGlow &&
+        old.rimShade==config.rimShade && old.cardShadow==config.cardShadow) return;
+    self.appearance=config;
+    [self setNeedsLayout];
+}
+
 - (void)layoutSubviews {
     [super layoutSubviews];
     if (CGRectIsEmpty(self.bounds)) return;
     CGRect shell=CGRectInset(self.bounds,LA_GP_SIDE_INSET,-LA_GP_OUTSET);
     CGRect body=CGRectInset(shell,LA_GP_BODY_INSET,LA_GP_BODY_INSET);
     if (CGRectIsEmpty(body)) return;
-    CGFloat radius=LAGPRadius(body.size.width,body.size.height,self.radius);
+    CGFloat radius=LAGPRadius(body.size.width,body.size.height,self.appearance.cornerRadius);
     BOOL dark=self.traitCollection.userInterfaceStyle==UIUserInterfaceStyleDark;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     if (self.dark!=dark) { self.dark=dark; self.platter.effect=LAGlassPlatterMaterial(dark); }
     self.platter.frame=body;
     self.platter.layer.cornerRadius=radius;
-    [self.chrome applyToView:self body:body radius:radius dark:dark];
+    [self.chrome applyToView:self body:body radius:radius dark:dark config:self.appearance];
     [CATransaction commit];
 }
 
