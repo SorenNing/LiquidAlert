@@ -21,9 +21,6 @@ static LAConfig LADefaultConfig(void) {
     cfg.springMotion = LA_DEFAULT_SPRING_MOTION;
     cfg.capsuleButtons = LA_DEFAULT_CAPSULE_BUTTONS;
     cfg.destructiveFill = LA_DEFAULT_DESTRUCTIVE_FILL;
-    cfg.blurRadius = LA_DEFAULT_BLUR_RADIUS;
-    cfg.tintStrength = LA_DEFAULT_TINT_STRENGTH;
-    cfg.bendDepth = LA_DEFAULT_BEND_DEPTH;
     cfg.cornerRadius = LA_DEFAULT_CORNER_RADIUS;
     return cfg;
 }
@@ -51,15 +48,6 @@ static void LAApplyDictToConfig(NSDictionary *dict, LAConfig *cfg) {
     }
     if ((v = dict[LA_KEY_DESTRUCTIVE_FILL]) != nil && [v respondsToSelector:@selector(boolValue)]) {
         cfg->destructiveFill = [v boolValue];
-    }
-    if ((v = dict[LA_KEY_BLUR_RADIUS]) != nil && [v respondsToSelector:@selector(floatValue)]) {
-        cfg->blurRadius = LAClampFloat([v floatValue], 0.0f, 24.0f);
-    }
-    if ((v = dict[LA_KEY_TINT_STRENGTH]) != nil && [v respondsToSelector:@selector(floatValue)]) {
-        cfg->tintStrength = LAClampFloat([v floatValue], 0.0f, 1.0f);
-    }
-    if ((v = dict[LA_KEY_BEND_DEPTH]) != nil && [v respondsToSelector:@selector(floatValue)]) {
-        cfg->bendDepth = LAClampFloat([v floatValue], 0.0f, 1.5f);
     }
     if ((v = dict[LA_KEY_CORNER_RADIUS]) != nil && [v respondsToSelector:@selector(floatValue)]) {
         cfg->cornerRadius = LAClampFloat([v floatValue], 18.0f, 44.0f);
@@ -167,38 +155,4 @@ void LAWriteConfigSnapshot(NSDictionary *dict) {
                                                         error:nil];
         [data writeToFile:LA_SNAPSHOT_PATH atomically:YES];
     }
-}
-
-static NSString *LAFindResourceBundleAtRoot(NSString *root) {
-    NSString *folder = [root stringByAppendingPathComponent:@"Library/Application Support/LiquidAlert/LiquidAlertResources.bundle"];
-    NSString *metal = [folder stringByAppendingPathComponent:@"LiquidAlert.metallib"];
-    return [[NSFileManager defaultManager] isReadableFileAtPath:metal] ? folder : nil;
-}
-
-NSString *LAResolveResourcesBundlePath(void) {
-    static NSString *cachedPath = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        Dl_info info;
-        if (dladdr((const void *)&LAResolveResourcesBundlePath, &info) && info.dli_fname) {
-            NSString *image = [NSString stringWithUTF8String:info.dli_fname];
-            if (image.length) {
-                // RootHide can report the loader alias or the relocated physical image.
-                for (NSString *path in @[image, image.stringByResolvingSymlinksInPath]) {
-                    NSString *parent = [path stringByDeletingLastPathComponent];
-                    for (NSString *suffix in @[@"/usr/lib/TweakInject", @"/Library/MobileSubstrate/DynamicLibraries"]) {
-                        if (![parent hasSuffix:suffix]) continue;
-                        NSString *root = [parent substringToIndex:parent.length - suffix.length];
-                        cachedPath = LAFindResourceBundleAtRoot(root.length ? root : @"/");
-                        if (cachedPath) return;
-                    }
-                }
-            }
-        }
-        for (NSString *root in @[@"/var/jb", @"/"]) {
-            cachedPath = LAFindResourceBundleAtRoot(root);
-            if (cachedPath) return;
-        }
-    });
-    return cachedPath;
 }

@@ -11,7 +11,6 @@ extern "C" {
 LAConfig LAGetConfig(void);
 void LAReloadConfig(void);
 void LAWriteConfigSnapshot(NSDictionary *dict);
-NSString *LAResolveResourcesBundlePath(void);
 
 #ifdef __cplusplus
 }

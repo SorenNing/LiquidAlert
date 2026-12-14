@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local static gate: C99 forward declarations, plist validity, Metal shader sanity, and arm64/arm64e clang syntax check."""
+"""Local static gate: C99 forward declarations, plist validity, GlassPlatter geometry, and arm64/arm64e clang syntax check."""
 
 import os
 import plistlib
@@ -7,6 +7,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -100,26 +102,34 @@ def check_preferences_stub() -> None:
     print("[OK] Preferences classes & _specifiers ivar exported for both architectures")
 
 
-def check_metal_source() -> None:
-    metal_path = os.path.join(ROOT, "Sources", "LiquidAlertShaders.metal")
-    with open(metal_path, "r", encoding="utf-8") as fp:
-        src = fp.read()
-    for token in ("la_glass_vertex", "la_glass_fragment", "la_round_rect_sdf", "la_sample_frosted", "GOLDEN_ANGLE"):
-        assert token in src, f"Missing Metal shader token: {token}"
-    # Verify uniform struct field count matches Objective-C LAMetalUniforms
-    m_metal = re.search(r"struct\s+LAGlassUniforms\s*\{(.*?)\};", src, re.S)
-    assert m_metal, "LAGlassUniforms struct not found"
-    metal_fields = [l.strip() for l in m_metal.group(1).splitlines() if l.strip() and not l.strip().startswith("//")]
-
-    with open(os.path.join(ROOT, "Sources", "LiquidAlertGlassView.m"), "r", encoding="utf-8") as fp:
-        objc = fp.read()
-    m_objc = re.search(r"typedef\s+struct\s*\{(.*?)\}\s*LAMetalUniforms;", objc, re.S)
-    assert m_objc, "LAMetalUniforms struct not found"
-    objc_fields = [l.strip() for l in m_objc.group(1).splitlines() if l.strip() and not l.strip().startswith("//")]
-    assert len(metal_fields) == len(objc_fields), (
-        f"Uniform struct field count mismatch: Metal={len(metal_fields)} vs ObjC={len(objc_fields)}"
-    )
-    print(f"[OK] Metal shader & uniform layout verified ({len(metal_fields)} fields)")
+def check_glass_platter() -> None:
+    root = Path(ROOT)
+    renderer = (root / "Sources/LiquidAlertGlassView.m").read_text()
+    hooks = (root / "Sources/Tweak.m").read_text()
+    builder = (root / "tools/build.py").read_text()
+    assert not list((root / "Sources").glob("*.metal"))
+    for forbidden in ("<Metal/", "captureBackdrop", "drawViewHierarchy", "metallib", '"-framework", "Metal"'):
+        assert forbidden not in renderer + hooks + builder, forbidden
+    for required in ('UIBlurEffectStyleSystemUltraThinMaterialDark', 'UIBlurEffectStyleSystemUltraThinMaterialLight',
+                     '@"plusL"', 'LAGPSampleRim', 'shadowPath', 'NSCache'):
+        assert required in renderer, required
+    assert "[style.chrome applyToView:view body:view.bounds radius:radius dark:dark]" in hooks
+    assert "[style.chrome detach]" in hooks
+    with (root / "Prefs/Resources/Root.plist").open("rb") as fp:
+        keys = {item.get("key") for item in plistlib.load(fp)["items"]}
+    assert {"BlurRadius", "TintStrength", "BendDepth"}.isdisjoint(keys)
+    assert "CornerRadius" in keys
+    for name in ("LICENSE-GlassDialog", "LICENSE-GlassPlatter", "NOTICE-GlassPlatter"):
+        assert (root / name).is_file() and name in builder
+    cc = shutil.which("cc") or shutil.which("clang")
+    if not cc:
+        raise RuntimeError("C compiler required for GlassPlatter geometry checks")
+    with tempfile.TemporaryDirectory() as td:
+        exe = str(Path(td) / "platter-math")
+        subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-I", str(root / "Sources"),
+                        str(root / "tools/test_platter_math.c"), "-lm", "-o", exe], check=True)
+        subprocess.run([exe], check=True)
+    print("[OK] GlassPlatter source, settings, notices and no snapshot/Metal dependencies")
 
 
 def check_clang_syntax() -> None:
@@ -173,7 +183,7 @@ def check_alert_lifecycle() -> None:
         "Do not mount on UIWindow or hide the stock controller's root view"
     )
     assert "alert.presentationController.containerView" in src
-    assert "((void(*)(id,SEL,UIViewController *,BOOL,void(^)(void)))gPresent)(self,sel,target,animated,completion);" in src
+    assert "presentViewController:animated:completion:" not in src and "gPresent" not in src
     assert "dismissViewControllerAnimated:" not in src and "handler(action)" not in src, (
         "Selection must return to UIKit with the original action"
     )
@@ -186,7 +196,7 @@ def check_alert_lifecycle() -> None:
     assert desktop.count("LAReplace(") == 1 and "LAReplace(sb,layout,(IMP)LADesktopDidLayout)" in desktop
     assert 'objc_getClass("_SBAlertController")' in desktop and "return; // Never install" in desktop
     assert "!config.desktopAppearance" in desktop.split("LAReplace(", 1)[0]
-    desktop_layout = src.split("static void LADesktopDidLayout(", 1)[1].split("static void LAPresent(", 1)[0]
+    desktop_layout = src.split("static void LADesktopDidLayout(", 1)[1].split("static void LAWillAppear(", 1)[0]
     assert "gDesktopLayout)(alert,sel);" in desktop_layout and "config.desktopAppearance && LADesktopAlertAllowed(alert)" in desktop_layout
     assert not re.search(r"captureBackdrop|nativeMask|addSubview|kPane|LANativeActionSelector", desktop_layout)
     allow = src.split("static BOOL LADesktopAlertAllowed(", 1)[1].split("static void LAAppDidLayout(", 1)[0]
@@ -209,7 +219,7 @@ def main() -> None:
     check_alert_lifecycle()
     check_plists()
     check_preferences_stub()
-    check_metal_source()
+    check_glass_platter()
     check_clang_syntax()
     print("ALL_CHECKS_PASSED")
 

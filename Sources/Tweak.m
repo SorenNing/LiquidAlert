@@ -10,8 +10,8 @@
 #import "LiquidAlertGlassView.h"
 
 // Layout translated from bilalgursen/liquid-glass GlassDialog (MIT).
-static char kPane, kCapture, kNativeStyle;
-static IMP gPresent, gWillAppear, gWillDisappear, gDidDisappear, gAppLayout, gDesktopLayout;
+static char kPane, kNativeStyle;
+static IMP gWillAppear, gWillDisappear, gDidDisappear, gAppLayout, gDesktopLayout;
 
 // Private UIKit bridge: reject unknown ABIs instead of imitating an action callback.
 static SEL LANativeActionSelector(UIAlertController *alert) {
@@ -247,9 +247,7 @@ static BOOL LAOverlayEligible(UIAlertController *alert, LAConfig config) {
 @property(nonatomic) BOOL dark;
 @property(nonatomic) CGFloat radius;
 @property(nonatomic) CGFloat appliedRadius;
-@property(nonatomic) CGFloat borderWidth;
-@property(nonatomic,strong) UIColor *borderColor;
-@property(nonatomic,strong) UIColor *appliedBorderColor;
+@property(nonatomic,strong) LAGlassPlatterChrome *chrome;
 @property(nonatomic) BOOL busy;
 @end
 @implementation LANativeCardStyle
@@ -284,23 +282,19 @@ static UIVisualEffectView *LAFindNativeCard(UIView *root) {
 
 static void LARestoreNativeCard(LANativeCardStyle *style) {
     UIVisualEffectView *view=style.surface;
-    if (!view) return;
+    if (!view) { [style.chrome detach]; return; }
     style.busy=YES;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     if (style.appliedEffect && view.effect==style.appliedEffect) view.effect=style.originalEffect;
     if (view.layer.cornerRadius==style.appliedRadius) view.layer.cornerRadius=style.radius;
-    if (view.layer.borderWidth==0.80) view.layer.borderWidth=style.borderWidth;
-    CGColorRef current=view.layer.borderColor;
-    if (current && style.appliedBorderColor && CGColorEqualToColor(current,style.appliedBorderColor.CGColor)) {
-        view.layer.borderColor=style.borderColor.CGColor;
-    }
+    [style.chrome detach];
     [CATransaction commit];
     style.busy=NO;
 }
 
 // A native card receives only material and border changes: no added views,
-// window capture, text-field reparenting, action interception or dismissal.
+// text-field reparenting, action interception or dismissal.
 static void LAUpdateNativeCard(UIAlertController *alert, LAConfig config, BOOL permitted) {
     LANativeCardStyle *style=objc_getAssociatedObject(alert,&kNativeStyle);
     if (style.busy) return;
@@ -317,34 +311,25 @@ static void LAUpdateNativeCard(UIAlertController *alert, LAConfig config, BOOL p
         style=[LANativeCardStyle new];
         style.surface=view;
         style.radius=view.layer.cornerRadius;
-        style.borderWidth=view.layer.borderWidth;
-        CGColorRef color=view.layer.borderColor;
-        if (color) style.borderColor=[UIColor colorWithCGColor:color];
+        style.chrome=[LAGlassPlatterChrome new];
         objc_setAssociatedObject(alert,&kNativeStyle,style,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     UIVisualEffect *current=view.effect;
     BOOL ownsEffect=style.appliedEffect && current==style.appliedEffect;
     BOOL changeEffect=!ownsEffect || style.dark!=dark;
     if (!ownsEffect) style.originalEffect=current;
-    CGColorRef currentBorder=view.layer.borderColor;
-    BOOL ownsBorder=currentBorder && style.appliedBorderColor && CGColorEqualToColor(currentBorder,style.appliedBorderColor.CGColor);
-    if (!changeEffect && ownsBorder && view.layer.cornerRadius==radius && view.layer.borderWidth==0.80) return;
     if (view.layer.cornerRadius!=style.appliedRadius) style.radius=view.layer.cornerRadius;
-    if (view.layer.borderWidth!=0.80) style.borderWidth=view.layer.borderWidth;
-    if (!ownsBorder) style.borderColor=currentBorder ? [UIColor colorWithCGColor:currentBorder] : nil;
     style.busy=YES;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     if (changeEffect) {
         style.dark=dark;
-        view.effect=[UIBlurEffect effectWithStyle:dark ? UIBlurEffectStyleSystemUltraThinMaterialDark : UIBlurEffectStyleSystemUltraThinMaterialLight];
+        view.effect=LAGlassPlatterMaterial(dark);
         style.appliedEffect=view.effect; // UIVisualEffectView copies on assignment.
     }
     style.appliedRadius=radius;
-    style.appliedBorderColor=[UIColor colorWithWhite:dark ? 1 : 0 alpha:dark ? 0.38 : 0.16];
-    view.layer.cornerRadius=radius;
-    view.layer.borderWidth=0.80;
-    view.layer.borderColor=style.appliedBorderColor.CGColor;
+    if (view.layer.cornerRadius!=radius) view.layer.cornerRadius=radius;
+    [style.chrome applyToView:view body:view.bounds radius:radius dark:dark];
     [CATransaction commit];
     style.busy=NO;
 }
@@ -387,26 +372,9 @@ static void LADesktopDidLayout(UIAlertController *alert, SEL sel) {
     LAUpdateNativeCard(alert,config,permitted);
 }
 
-static void LAPresent(UIViewController *self, SEL sel, UIViewController *target, BOOL animated, void (^completion)(void)) {
-    // Capture only the app view below the alert, never a frame containing the native dialog.
-    if (NSThread.isMainThread && object_getClass(target)==objc_getClass("UIAlertController") && !self.presentedViewController) {
-        UIWindow *window=self.viewIfLoaded.window;
-        UIAlertController *alert=(UIAlertController *)target;
-        LAConfig config=LAGetConfig();
-        if (window && LAOverlayEligible(alert,config) && LANativeActionSelector(alert)) {
-            LiquidAlertGlassView *glass=[[LiquidAlertGlassView alloc] initWithFrame:CGRectZero config:config];
-            if ([glass captureBackdropFromWindow:window]) objc_setAssociatedObject(alert,&kCapture,glass,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-    }
-    // Always present the original controller exactly once.
-    ((void(*)(id,SEL,UIViewController *,BOOL,void(^)(void)))gPresent)(self,sel,target,animated,completion);
-}
-
 static void LAWillAppear(UIAlertController *alert, SEL sel, BOOL animated) {
     ((void(*)(id,SEL,BOOL))gWillAppear)(alert,sel,animated);
     if (!NSThread.isMainThread || object_getClass(alert)!=objc_getClass("UIAlertController") || objc_getAssociatedObject(alert,&kPane)) return;
-    LiquidAlertGlassView *glass=objc_getAssociatedObject(alert,&kCapture);
-    objc_setAssociatedObject(alert,&kCapture,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     LAConfig config=LAGetConfig();
     if (!LAOverlayEligible(alert,config)) return;
     SEL nativeAction=LANativeActionSelector(alert);
@@ -422,10 +390,9 @@ static void LAWillAppear(UIAlertController *alert, SEL sel, BOOL animated) {
     // a root already attached to an unrelated hierarchy is not.
     if (root.superview && ![root isDescendantOfView:container]) return;
 
-    if (![glass hasCaptureForWindow:container.window]) glass=[[LiquidAlertGlassView alloc] initWithFrame:CGRectZero config:config];
+    LiquidAlertGlassView *glass=[[LiquidAlertGlassView alloc] initWithFrame:CGRectZero config:config];
     LAPane *pane=[[LAPane alloc] initWithAlert:alert config:config frame:container.bounds];
     if (!glass || !pane) return;
-    [glass applyConfig:config];
     pane.glass=glass;
     [pane.card insertSubview:glass atIndex:0];
     pane.nativeAction=nativeAction;
@@ -517,15 +484,11 @@ __attribute__((constructor)) static void LiquidAlertInit(void) {
             return; // Never install the App presentation/dismissal hooks here.
         }
         if (class_getInstanceMethod(alert,layout)) gAppLayout=LAReplace(alert,layout,(IMP)LAAppDidLayout);
-        Class controller=objc_getClass("UIViewController");
-        if (!controller) return;
         SEL appear=@selector(viewWillAppear:), leaving=@selector(viewWillDisappear:), left=@selector(viewDidDisappear:);
-        SEL present=@selector(presentViewController:animated:completion:);
         if (!class_getInstanceMethod(alert,appear) || !class_getInstanceMethod(alert,leaving) ||
-            !class_getInstanceMethod(alert,left) || !class_getInstanceMethod(controller,present)) return;
+            !class_getInstanceMethod(alert,left)) return;
         gWillAppear=LAReplace(alert,appear,(IMP)LAWillAppear);
         gWillDisappear=LAReplace(alert,leaving,(IMP)LAWillDisappear);
         gDidDisappear=LAReplace(alert,left,(IMP)LADidDisappear);
-        gPresent=LAReplace(controller,present,(IMP)LAPresent);
     });
 }

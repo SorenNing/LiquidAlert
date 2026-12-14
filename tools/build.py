@@ -8,13 +8,12 @@ import os
 import shutil
 import struct
 import subprocess
-import sys
 
 from mkdeb import build_deb
 
 PACKAGE_ID = "com.ning.liquidalert"
 PACKAGE_NAME = "LiquidAlert"
-VERSION = "0.2.4"
+VERSION = "0.2.5"
 MIN_IOS = "15.0"
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -44,28 +43,7 @@ def read_macho_cpusubtype(path: str) -> int:
     return cpusubtype
 
 
-def compile_metal_library(build_dir: str) -> str:
-    metal_src = os.path.join(ROOT, "Sources", "LiquidAlertShaders.metal")
-    air_out = os.path.join(build_dir, "LiquidAlertShaders.air")
-    lib_out = os.path.join(build_dir, "LiquidAlert.metallib")
-
-    run([
-        "xcrun", "-sdk", "iphoneos", "metal",
-        f"-mios-version-min={MIN_IOS}",
-        "-O2", "-c", metal_src, "-o", air_out,
-    ])
-    run([
-        "xcrun", "-sdk", "iphoneos", "metallib",
-        air_out, "-o", lib_out,
-    ])
-    with open(lib_out, "rb") as fp:
-        magic = fp.read(4)
-    if magic != b"MTLB":
-        raise RuntimeError(f"Invalid metallib magic in {lib_out}: {magic!r}")
-    return lib_out
-
-
-def build_variant(arch: str, dist_dir: str, metallib_path: str) -> dict:
+def build_variant(arch: str, dist_dir: str) -> dict:
     assert arch in ("arm64", "arm64e"), f"Unsupported arch: {arch}"
     is_roothide = (arch == "arm64e")
     deb_arch = "iphoneos-arm64e" if is_roothide else "iphoneos-arm64"
@@ -107,7 +85,6 @@ def build_variant(arch: str, dist_dir: str, metallib_path: str) -> dict:
         "-framework", "UIKit",
         "-framework", "QuartzCore",
         "-framework", "CoreGraphics",
-        "-framework", "Metal",
         "-o", dylib_out,
     ] + tweak_sources)
 
@@ -145,13 +122,13 @@ def build_variant(arch: str, dist_dir: str, metallib_path: str) -> dict:
         return os.path.join(stage, prefix, *parts) if prefix else os.path.join(stage, *parts)
 
     dyn_dir = sjoin("Library", "MobileSubstrate", "DynamicLibraries")
-    res_dir = sjoin("Library", "Application Support", "LiquidAlert", "LiquidAlertResources.bundle")
     prefs_bundle_dir = sjoin("Library", "PreferenceBundles", "LiquidAlertPrefs.bundle")
     prefs_loader_dir = sjoin("Library", "PreferenceLoader", "Preferences")
     sandy_dir = sjoin("Library", "libSandySupport", "Profiles")
+    doc_dir = sjoin("usr", "share", "doc", PACKAGE_ID)
     debian_dir = os.path.join(stage, "DEBIAN")
 
-    for d in (dyn_dir, res_dir, prefs_bundle_dir, prefs_loader_dir, sandy_dir, debian_dir):
+    for d in (dyn_dir, prefs_bundle_dir, prefs_loader_dir, sandy_dir, doc_dir, debian_dir):
         os.makedirs(d, exist_ok=True)
 
     shutil.copy2(dylib_out, os.path.join(dyn_dir, "LiquidAlert.dylib"))
@@ -159,8 +136,8 @@ def build_variant(arch: str, dist_dir: str, metallib_path: str) -> dict:
         os.path.join(ROOT, "Packaging", "LiquidAlert.plist"),
         os.path.join(dyn_dir, "LiquidAlert.plist"),
     )
-    shutil.copy2(metallib_path, os.path.join(res_dir, "LiquidAlert.metallib"))
-    shutil.copy2(os.path.join(ROOT, "LICENSE-GlassDialog"), os.path.join(res_dir, "LICENSE-GlassDialog"))
+    for filename in ("LICENSE-GlassDialog", "LICENSE-GlassPlatter", "NOTICE-GlassPlatter"):
+        shutil.copy2(os.path.join(ROOT, filename), os.path.join(doc_dir, filename))
 
     shutil.copy2(prefs_out, os.path.join(prefs_bundle_dir, "LiquidAlertPrefs"))
     shutil.copy2(
@@ -191,9 +168,11 @@ def build_variant(arch: str, dist_dir: str, metallib_path: str) -> dict:
         f"Name: {PACKAGE_NAME}\n"
         f"Version: {VERSION}\n"
         f"Architecture: {deb_arch}\n"
-        f"Description: iOS 系统居中弹窗液态玻璃样式（Metal 折射磨砂 + 同心圆角胶囊按钮 + 弹性动效）\n"
-        f"Maintainer: Ning&Bilal Abdullah Gürşen\n"
-        f"Author: Ning&Bilal Abdullah Gürşen\n"
+        "Description: iOS 系统居中弹窗液态玻璃样式（GlassPlatter 实时模糊）\n"
+        " Ning 适配；布局源自 Bilal Abdullah Gürşen 的 GlassDialog，\n"
+        " 材质源自 GlassPlatter（基于 Vadim Drobinin 的 Theseus）。\n"
+        "Maintainer: Ning&Bilal Abdullah Gürşen&Vadim Drobinin\n"
+        "Author: Ning&Bilal Abdullah Gürşen&Vadim Drobinin\n"
         f"Section: Tweaks\n"
         f"Depends: firmware (>= {MIN_IOS}), mobilesubstrate, preferenceloader\n"
     )
@@ -212,7 +191,6 @@ def build_variant(arch: str, dist_dir: str, metallib_path: str) -> dict:
         "sha256": sha256_file(deb_path),
         "dylib_cpusubtype": hex(sub_dylib),
         "prefs_cpusubtype": hex(sub_prefs),
-        "metallib_size": os.path.getsize(metallib_path),
     }
 
 
@@ -223,14 +201,11 @@ def main():
     args = parser.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
-    metal_work = os.path.join(args.out, "_metal")
-    os.makedirs(metal_work, exist_ok=True)
-    metallib_path = compile_metal_library(metal_work)
 
     arches = ["arm64", "arm64e"] if args.arch == "all" else [args.arch]
     results = []
     for a in arches:
-        results.append(build_variant(a, args.out, metallib_path))
+        results.append(build_variant(a, args.out))
 
     # Write SHA256SUMS and verification report
     sums_lines = [f"{r['sha256']}  {r['deb_name']}" for r in results]

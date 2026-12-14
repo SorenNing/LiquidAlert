@@ -77,63 +77,9 @@
             <key>cell</key>
             <string>PSGroupCell</string>
             <key>label</key>
-            <string>光学参数（对齐 GlassDialog）</string>
+            <string>卡片外观</string>
             <key>footerText</key>
-            <string>默认参数：磨砂 10.25、着染 0.60、折射 0.70、圆角 34。</string>
-        </dict>
-        <dict>
-            <key>cell</key>
-            <string>PSSliderCell</string>
-            <key>default</key>
-            <real>10.25</real>
-            <key>min</key>
-            <real>0.0</real>
-            <key>max</key>
-            <real>20.0</real>
-            <key>showValue</key>
-            <true/>
-            <key>defaults</key>
-            <string>com.ning.liquidalert</string>
-            <key>key</key>
-            <string>BlurRadius</string>
-            <key>label</key>
-            <string>磨砂半径</string>
-        </dict>
-        <dict>
-            <key>cell</key>
-            <string>PSSliderCell</string>
-            <key>default</key>
-            <real>0.60</real>
-            <key>min</key>
-            <real>0.0</real>
-            <key>max</key>
-            <real>0.95</real>
-            <key>showValue</key>
-            <true/>
-            <key>defaults</key>
-            <string>com.ning.liquidalert</string>
-            <key>key</key>
-            <string>TintStrength</string>
-            <key>label</key>
-            <string>玻璃着染</string>
-        </dict>
-        <dict>
-            <key>cell</key>
-            <string>PSSliderCell</string>
-            <key>default</key>
-            <real>0.70</real>
-            <key>min</key>
-            <real>0.0</real>
-            <key>max</key>
-            <real>1.40</real>
-            <key>showValue</key>
-            <true/>
-            <key>defaults</key>
-            <string>com.ning.liquidalert</string>
-            <key>key</key>
-            <string>BendDepth</string>
-            <key>label</key>
-            <string>边缘折射</string>
+            <string>弹窗圆角默认 34 pt。</string>
         </dict>
         <dict>
             <key>cell</key>
