@@ -165,32 +165,35 @@ void LAWriteConfigSnapshot(NSDictionary *dict) {
     }
 }
 
+static NSString *LAFindResourceBundleAtRoot(NSString *root) {
+    NSString *folder = [root stringByAppendingPathComponent:@"Library/Application Support/LiquidAlert/LiquidAlertResources.bundle"];
+    NSString *metal = [folder stringByAppendingPathComponent:@"LiquidAlert.metallib"];
+    return [[NSFileManager defaultManager] isReadableFileAtPath:metal] ? folder : nil;
+}
+
 NSString *LAResolveResourcesBundlePath(void) {
     static NSString *cachedPath = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         Dl_info info;
         if (dladdr((const void *)&LAResolveResourcesBundlePath, &info) && info.dli_fname) {
-            NSString *dylibPath = [NSString stringWithUTF8String:info.dli_fname];
-            // .../Library/MobileSubstrate/DynamicLibraries/LiquidAlert.dylib -> .../Library
-            NSString *dynDir = [dylibPath stringByDeletingLastPathComponent];
-            NSString *msDir = [dynDir stringByDeletingLastPathComponent];
-            NSString *libDir = [msDir stringByDeletingLastPathComponent];
-            NSString *candidate = [libDir stringByAppendingPathComponent:@"Application Support/LiquidAlert/LiquidAlertResources.bundle"];
-            if ([[NSFileManager defaultManager] fileExistsAtPath:candidate]) {
-                cachedPath = candidate;
-                return;
+            NSString *image = [NSString stringWithUTF8String:info.dli_fname];
+            if (image.length) {
+                // RootHide can report the loader alias or the relocated physical image.
+                for (NSString *path in @[image, image.stringByResolvingSymlinksInPath]) {
+                    NSString *parent = [path stringByDeletingLastPathComponent];
+                    for (NSString *suffix in @[@"/usr/lib/TweakInject", @"/Library/MobileSubstrate/DynamicLibraries"]) {
+                        if (![parent hasSuffix:suffix]) continue;
+                        NSString *root = [parent substringToIndex:parent.length - suffix.length];
+                        cachedPath = LAFindResourceBundleAtRoot(root.length ? root : @"/");
+                        if (cachedPath) return;
+                    }
+                }
             }
         }
-        NSArray<NSString *> *fallbacks = @[
-            @"/var/jb/Library/Application Support/LiquidAlert/LiquidAlertResources.bundle",
-            @"/Library/Application Support/LiquidAlert/LiquidAlertResources.bundle"
-        ];
-        for (NSString *p in fallbacks) {
-            if ([[NSFileManager defaultManager] fileExistsAtPath:p]) {
-                cachedPath = p;
-                return;
-            }
+        for (NSString *root in @[@"/var/jb", @"/"]) {
+            cachedPath = LAFindResourceBundleAtRoot(root);
+            if (cachedPath) return;
         }
     });
     return cachedPath;

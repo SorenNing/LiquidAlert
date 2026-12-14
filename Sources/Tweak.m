@@ -264,25 +264,31 @@ static void LAAfterAppear(UIAlertController *alert, SEL sel, BOOL animated) {
     LiquidAlertGlassView *glass=objc_getAssociatedObject(alert,&kCapture);
     objc_setAssociatedObject(alert,&kCapture,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     LAConfig config=LAGetConfig();
-    if (!glass || !LAEligible(alert,config)) return;
+    if (!LAEligible(alert,config)) return;
     UIView *root=alert.view;
     UIWindow *window=root.window;
-    if (!window || root==window || !alert.presentingViewController || ![glass hasCaptureForWindow:window]) return;
+    if (!window || root==window || !alert.presentingViewController) return;
+    // The snapshot is optional. Never use a different window or stale geometry
+    // as the live UIKit material's background.
+    BOOL useCapture=[glass hasCaptureForWindow:window];
+    if (!useCapture) glass=[[LiquidAlertGlassView alloc] initWithFrame:CGRectZero config:config];
     LAPane *pane=[[LAPane alloc] initWithAlert:alert config:config frame:window.bounds];
-    UIImageView *base=[[UIImageView alloc] initWithImage:glass.capturedBackdrop];
-    base.frame=pane.bounds;
-    base.autoresizingMask=UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [pane insertSubview:base atIndex:0];
+    if (useCapture) {
+        UIImageView *base=[[UIImageView alloc] initWithImage:glass.capturedBackdrop];
+        base.frame=pane.bounds;
+        base.autoresizingMask=UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [pane insertSubview:base atIndex:0];
+    }
     pane.previousHidden=root.hidden;
     [glass applyConfig:config];
     pane.glass=glass;
     glass.userInteractionEnabled=NO;
     [pane.card insertSubview:glass atIndex:0];
     [window addSubview:pane];
+    objc_setAssociatedObject(alert,&kPane,pane,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    root.hidden=YES;
     [pane layoutIfNeeded];
     [glass refreshBackdropFromHostView:root];
-    root.hidden=YES;
-    objc_setAssociatedObject(alert,&kPane,pane,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (animated) [pane enter];
 }
 
