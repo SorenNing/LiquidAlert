@@ -363,7 +363,7 @@ def check_native_routes() -> None:
     assert 'initWithFrame:glassFrame' in native
     assert '[map isDescendantOfView:next.backdrop]' in native
     assert '[next.backdrop isDescendantOfView:map]' in native
-    mount = native.split('static UIView *LALocationGlassMount(', 1)[1].split('static void LAClearNativeActionCapsules(', 1)[0]
+    mount = native.split('static UIView *LALocationGlassMount(', 1)[1].split('static void LASetHostHeight(', 1)[0]
     assert 'for (UIView *native in @[parts.header,parts.actions,map])' in mount
     assert 'CGFloat center=CGRectGetMidX(card);' in mount and 'LALocationGlassWidth(center,' in mount
     assert 'CGRectInset(card,-(width-CGRectGetWidth(card))/2,0)' in mount
@@ -374,15 +374,21 @@ def check_native_routes() -> None:
     assert 'if (attached && wideGlass) state.locationUsesWideGlass=YES;' in native
     assert 'LALocationFrame' not in src and 'LAScaleLocationGroup' not in src
     capsules = native.split('static void LAClearNativeActionCapsules(', 1)[1].split('static void LAPlayNativeLocationEntrance(', 1)[0]
-    assert 'LAResolveActionStrip(CGRectGetWidth(body)' in capsules and 'LAActionStripY(strip,' in capsules
-    assert '[sequence convertRect:sequence.bounds toView:card]' in capsules
+    height = native.split('static BOOL LAExtendLocationBottom(',1)[1].split('static void LAClearNativeActionCapsules(',1)[0]
+    assert 'LAResolveActionStrip(CGRectGetWidth(body)' in height and 'LAActionStripY(strip,' in capsules
+    assert 'body.size.height=LAActionStripHeight(' in height and '*glassFrame=body;' in height
+    assert 'body.origin' not in height and 'body.size.width=' not in height
+    assert 'LAActionStripTop(*strip)' in height and 'LARestoreLocationExtent(parts);' in native
+    assert 'CGAffineTransformMake(1,0,0,sy,0,ty)' in height
+    assert 'CGAffineTransformMake(1,0,0,1/sy,0,0)' in height
+    assert not re.search(r'addTarget|sendActions|setTitleColor|addGestureRecognizer|removeFromSuperview', height)
     assert 'CALayer *host=card.layer' in capsules and 'insertSublayer:pill above:parts.glass.layer' in capsules
     assert 'LAPlanNativeCapsuleRows' not in src and 'LACapsuleRowEdit' not in src
     assert not re.search(r'LAActionLabelsInSequence|UILabel|title|sizeThatFits|\.transform\s*=', capsules)
-    assert 'location-action-capsules-fixed' in native and '[pill removeFromSuperlayer]' in capsules
+    assert 'location-action-extended' in native and '[pill removeFromSuperlayer]' in capsules
     assert 'LAButtonCapsuleFill(dark)' in capsules and 'button.backgroundColor=LAButtonCapsuleFill(dark)' in src
     assert not re.search(r'UIVisualEffectView|setTitleColor|addTarget|sendActions', capsules)
-    assert 'LAUpdateNativeActionCapsules(alert,parts,config.capsuleButtons,dark)' in native
+    assert 'LAUpdateNativeActionCapsules(alert,parts,strip,dark)' in native
     assert 'location-action-area-pending' in native
     native_entry = native.split('static void LAPlayNativeLocationEntrance(', 1)[1].split('static void LARestoreNativeParts(', 1)[0]
     assert 'state.entryStarted || state.entryClosed' in native_entry
@@ -407,7 +413,7 @@ def check_native_routes() -> None:
     assert "return nil;" in excluded and "root.hidden=YES" not in excluded
     apply = native.split('static BOOL LAApplyNativeParts(', 1)[1]
     assert apply.index("map.window!=next.group.window") < apply.index("[map convertRect:")
-    assert capsules.index('sequence.window!=card.window') < capsules.index('[sequence convertRect:')
+    assert height.index('sequence.window!=window') < height.index('[sequence convertRect:')
     assert "if (attached && map && !parts.mapRounded)" in native
     assert "map.layer.cornerRadius=parts.originalMapRadius;" in native
     assert "[map removeFromSuperview]" not in src

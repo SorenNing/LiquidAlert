@@ -828,6 +828,10 @@ static CGFloat LAHorizontalProjection(UIView *view, UIWindow *window) {
 @property(nonatomic,strong) LAGlassPlatterFill *fill;
 @property(nonatomic,strong) LAGlassPlatterChrome *chrome;
 @property(nonatomic,copy) NSArray<CALayer *> *actionCapsules;
+@property(nonatomic,strong) NSMapTable<UIView *,NSValue *> *hostHeights;
+@property(nonatomic,strong) NSHashTable<UIView *> *textViews;
+@property(nonatomic) CGAffineTransform stripTransform;
+@property(nonatomic) CGAffineTransform textTransform;
 @property(nonatomic,weak) CALayer *entryLayer;
 @property(nonatomic,weak) UIView *mapViewport;
 @property(nonatomic) BOOL mapRounded;
@@ -976,24 +980,130 @@ static UIView *LALocationGlassMount(UIView *root, LANativeParts *parts, UIView *
     return nil;
 }
 
-// The location backdrop already owns a full-width, noninteractive drawing
-// surface. Paint its action area without touching UIKit rows, titles or hit tests.
+// Grow only the lower boundary of parents that would otherwise reject a tap
+// on the last row. Keep their local origins, widths and other children fixed.
+static void LASetHostHeight(UIView *host, CGFloat height) {
+    CGRect b=host.bounds;
+    CGFloat dy=height-CGRectGetHeight(b);
+    if (fabs(dy)<.01) return;
+    BOOL resize=host.autoresizesSubviews;
+    host.autoresizesSubviews=NO;
+    CGPoint position=host.layer.position;
+    position.x+=host.transform.c*host.layer.anchorPoint.y*dy;
+    position.y+=host.transform.d*host.layer.anchorPoint.y*dy;
+    b.size.height=height;
+    host.bounds=b;
+    host.layer.position=position;
+    host.autoresizesSubviews=resize;
+}
+
+static void LARestoreLocationExtent(LANativeParts *parts) {
+    UIView *sequence=parts.actions;
+    if (parts.textViews && CGAffineTransformEqualToTransform(sequence.transform,parts.stripTransform))
+        sequence.transform=CGAffineTransformIdentity;
+    for (UIView *v in parts.textViews) {
+        if (CGAffineTransformEqualToTransform(v.transform,parts.textTransform)) v.transform=CGAffineTransformIdentity;
+    }
+    parts.textViews=nil;
+    for (UIView *host in parts.hostHeights) {
+        CGPoint saved=[parts.hostHeights objectForKey:host].CGPointValue;
+        if (fabs(CGRectGetHeight(host.bounds)-saved.y)<.01) LASetHostHeight(host,saved.x);
+    }
+    parts.hostHeights=nil;
+}
+
+// Adjust one continuous native coordinate space, not individual action frames.
+// The inverse on the text leaves glyphs at their original point size. No
+// replacement buttons, identifiers, tap forwarding or action reordering.
+static BOOL LAExtendLocationBottom(UIAlertController *alert, LANativeParts *parts,
+                                   CGRect *glassFrame, LAActionStrip *strip) {
+    UIView *card=parts.decoration, *sequence=parts.actions, *map=parts.mapViewport;
+    UIView *parent=card.superview, *owner=sequence.superview;
+    UIWindow *window=card.window;
+    NSUInteger count=alert.actions.count;
+    if (!window || sequence.window!=window || map.window!=window || !owner || !parent ||
+        count<2 || count>8 || !LALocationRectUsable(sequence.bounds)) return NO;
+    if (!CGAffineTransformIsIdentity(sequence.transform) &&
+        (!parts.textViews || !CGAffineTransformEqualToTransform(sequence.transform,parts.stripTransform))) return NO;
+    // Measure from the unchanged map and stock backdrop every time; never
+    // accumulate height from the previous pass or the transformed action strip.
+    CGRect body=*glassFrame;
+    CGRect panel=[map convertRect:map.bounds toView:parent];
+    CGFloat top=CGRectGetMaxY(panel)-CGRectGetMinY(body);
+    CGFloat h=CGRectGetHeight(sequence.bounds);
+    if (!LALocationRectUsable(panel) || top<0 || !LAResolveActionStrip(CGRectGetWidth(body),top,h,(unsigned)count,strip)) return NO;
+    body.size.height=LAActionStripHeight(CGRectGetHeight(body),*strip);
+    CGRect projected=[parent convertRect:body toView:window];
+    CGRect safe=UIEdgeInsetsInsetRect(window.bounds,window.safeAreaInsets);
+    if (!LALocationRectUsable(projected) || CGRectGetMaxY(projected)>CGRectGetMaxY(safe)+.5) return NO;
+    CGRect slots=body;
+    slots.origin.y+=LAActionStripTop(*strip);
+    slots.size.height=strip->pitch*count;
+    CGRect local=[owner convertRect:slots fromView:parent];
+    CGFloat sy=CGRectGetHeight(local)/h;
+    CGFloat ty=CGRectGetMinY(local)+sequence.layer.anchorPoint.y*CGRectGetHeight(local)-sequence.layer.position.y;
+    if (!(sy>.6 && sy<2) || !isfinite(ty) || fabs(ty)>150) return NO;
+    NSMutableArray<UIView *> *queue=[NSMutableArray arrayWithObject:sequence];
+    NSHashTable<UIView *> *texts=[NSHashTable weakObjectsHashTable];
+    for (NSUInteger i=0;i<queue.count;i++) {
+        UIView *v=queue[i];
+        if ([v isKindOfClass:UILabel.class]) {
+            if (!CGAffineTransformIsIdentity(v.transform) &&
+                !([parts.textViews containsObject:v] && CGAffineTransformEqualToTransform(v.transform,parts.textTransform))) return NO;
+            [texts addObject:v];
+        } else {
+            if (queue.count+v.subviews.count>192) return NO;
+            [queue addObjectsFromArray:v.subviews];
+        }
+    }
+    if (texts.count<count) return NO;
+    if (!parts.hostHeights) parts.hostHeights=[NSMapTable weakToStrongObjectsMapTable];
+    BOOL inside=YES;
+    for (UIView *host=owner; host && host!=window; host=host.superview) {
+        CGRect boundary=(host==parent || [parent isDescendantOfView:host]) ? body : slots;
+        CGFloat needed=CGRectGetMaxY([host convertRect:boundary fromView:parent])-CGRectGetMinY(host.bounds);
+        CGFloat current=CGRectGetHeight(host.bounds);
+        NSValue *old=[parts.hostHeights objectForKey:host];
+        CGFloat original=old && fabs(current-old.CGPointValue.y)<.01 ? old.CGPointValue.x : current;
+        if (!isfinite(needed) || needed>current+180) return NO;
+        CGFloat target=MAX(original,needed);
+        if (fabs(target-current)>.01) {
+            if (!inside || !CATransform3DIsAffine(host.layer.transform)) return NO;
+            [parts.hostHeights setObject:[NSValue valueWithCGPoint:CGPointMake(original,target)] forKey:host];
+            LASetHostHeight(host,target);
+        }
+        if (host==alert.viewIfLoaded) inside=NO;
+    }
+    if (!LALocationGlassFits(parent,window,projected)) return NO;
+    for (UIView *v in parts.textViews) {
+        if (![texts containsObject:v] && CGAffineTransformEqualToTransform(v.transform,parts.textTransform))
+            v.transform=CGAffineTransformIdentity;
+    }
+    parts.textViews=texts;
+    parts.stripTransform=CGAffineTransformMake(1,0,0,sy,0,ty);
+    parts.textTransform=CGAffineTransformMake(1,0,0,1/sy,0,0);
+    if (!CGAffineTransformEqualToTransform(sequence.transform,parts.stripTransform)) sequence.transform=parts.stripTransform;
+    for (UIView *v in texts) {
+        if (!CGAffineTransformEqualToTransform(v.transform,parts.textTransform)) v.transform=parts.textTransform;
+    }
+    CGRect actual=[sequence convertRect:sequence.bounds toView:parent];
+    CGRect after=[map convertRect:map.bounds toView:parent];
+    if (fabs(CGRectGetMinY(actual)-CGRectGetMinY(slots))>.5 ||
+        fabs(CGRectGetMaxY(actual)-CGRectGetMaxY(slots))>.5 ||
+        fabs(CGRectGetMaxY(after)-CGRectGetMaxY(panel))>.5) return NO;
+    *glassFrame=body;
+    return YES;
+}
+
 static void LAClearNativeActionCapsules(LANativeParts *parts) {
     for (CALayer *pill in parts.actionCapsules) [pill removeFromSuperlayer];
     parts.actionCapsules=nil;
 }
 
-static BOOL LAUpdateNativeActionCapsules(UIAlertController *alert, LANativeParts *parts, BOOL enabled, BOOL dark) {
-    if (!enabled) { LAClearNativeActionCapsules(parts); return NO; }
-    UIView *card=parts.decoration, *sequence=parts.actions;
+static void LAUpdateNativeActionCapsules(UIAlertController *alert, LANativeParts *parts, LAActionStrip strip, BOOL dark) {
+    UIView *card=parts.decoration;
     NSUInteger count=alert.actions.count;
-    if (!card.window || sequence.window!=card.window || count<2 || count>8) return NO;
-    CGRect area=[sequence convertRect:sequence.bounds toView:card];
     CGRect body=card.bounds;
-    LAActionStrip strip;
-    if (!LALocationRectUsable(area) || !LALocationRectUsable(body) ||
-        !LAResolveActionStrip(CGRectGetWidth(body),CGRectGetMinY(area),CGRectGetHeight(area),
-                              (unsigned)count,&strip)) return NO;
     // The decoration sits behind native content. Its own layer is above the blur
     // subview, so the sequence's narrower clipping rect never cuts off a pill.
     CALayer *host=card.layer;
@@ -1013,7 +1123,6 @@ static BOOL LAUpdateNativeActionCapsules(UIAlertController *alert, LANativeParts
         if (!pill.backgroundColor || !CGColorEqualToColor(pill.backgroundColor,fill.CGColor)) pill.backgroundColor=fill.CGColor;
         if (pill.superlayer!=host) [host insertSublayer:pill above:parts.glass.layer];
     }
-    return YES;
 }
 
 // Move glass and native content together only when they share an isolated
@@ -1057,6 +1166,7 @@ static void LARestoreNativeParts(UIAlertController *alert) {
         if (map.clipsToBounds) map.clipsToBounds=parts.mapWasClipped;
     }
     [parts.entryLayer removeAnimationForKey:@"la.entry.motion"];
+    LARestoreLocationExtent(parts);
     LAClearNativeActionCapsules(parts);
     if (parts.backdrop.hidden) parts.backdrop.hidden=parts.backdropWasHidden;
     [parts.chrome detach];
@@ -1104,7 +1214,7 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
     if (map) {
         const char *reason=state.locationWidthReason ?: "location-width-late";
         // Do not start a width change after appearance. Existing wide glass
-        // follows later UIKit layout passes without touching any native frames.
+        // tracks later UIKit layout passes independently of bottom expansion.
         if (state && (!state.locationWidthLocked || state.locationUsesWideGlass)) {
             UIView *mount=LALocationGlassMount(alert.viewIfLoaded,next,map,&anchor,&glassFrame,&reason);
             if (mount) {
@@ -1143,17 +1253,19 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
         parts.decorationAnchor=anchor;
     }
     [parts.fill applyToView:parts.glass dark:dark transparency:config.glassTransparency];
-    if (!CGRectEqualToRect(parts.decoration.frame,glassFrame)) parts.decoration.frame=glassFrame;
     BOOL attached=parts.decoration.superview==parent && parts.decoration.window==backdrop.window;
+    LAActionStrip strip={0};
+    BOOL extended=attached && map && config.capsuleButtons && LAExtendLocationBottom(alert,parts,&glassFrame,&strip);
+    if (!extended && map) {
+        LARestoreLocationExtent(parts);
+        LAClearNativeActionCapsules(parts);
+    }
+    if (!CGRectEqualToRect(parts.decoration.frame,glassFrame)) parts.decoration.frame=glassFrame;
     if (attached && !backdrop.hidden) backdrop.hidden=YES;
     if (attached && wideGlass) state.locationUsesWideGlass=YES;
-    if (attached && map) {
-        BOOL capsules=LAUpdateNativeActionCapsules(alert,parts,config.capsuleButtons,dark);
-        if (layoutReason && config.capsuleButtons) {
-            if (!capsules) *layoutReason="location-action-area-pending";
-            if (capsules) *layoutReason="location-action-capsules-fixed";
-        }
-    }
+    if (extended) LAUpdateNativeActionCapsules(alert,parts,strip,dark);
+    if (attached && map && config.capsuleButtons && layoutReason)
+        *layoutReason=extended ? "location-action-extended" : "location-action-area-pending";
     CGRect body=parts.decoration.bounds;
     if (!CGRectEqualToRect(parts.glass.frame,body)) parts.glass.frame=body;
     CGFloat radius=MIN(config.cornerRadius,MIN(body.size.width,body.size.height)/2.0);

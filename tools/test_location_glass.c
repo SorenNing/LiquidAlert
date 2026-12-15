@@ -19,24 +19,26 @@ int main(void) {
     assert(near(LALocationGlassWidth(NAN,270,0,430,1,328),270));
     assert(near(LALocationGlassWidth(215,270,0,430,0,328),270));
     LAActionStrip strip;
-    // The capture has three 44pt rows, and no modification of their native centers.
+    // 430pt phone, card 328 x 392, the native map ends at y=260.
     assert(LAResolveActionStrip(width,260,132,3,&strip));
-    assert(near(strip.width,300) && near(strip.height,34));
-    assert(near((width-strip.width)/2,14));
-    for (unsigned i=0;i<3;i++) {
-        double y=LAActionStripY(strip,i);
-        assert(near(y+strip.height/2,282+44*i));
-        assert(y>=260 && y+strip.height<=392);
-        if (i) assert(near(y-LAActionStripY(strip,i-1)-strip.height,10));
-    }
-    assert(LAResolveActionStrip(width,260,180,3,&strip) && near(strip.height,50));
+    assert(near(strip.width,300) && near(strip.height,50) && near(strip.pitch,60));
+    assert(near((width-strip.width)/2,14) && near(strip.first,270));
+    assert(near(strip.bottom,454) && near(LAActionStripHeight(392,strip)-392,62));
+    assert(near(LAActionStripHeight(454,strip),454) && near(LAActionStripHeight(480,strip),480));
+    assert(near(strip.bottom-LAActionStripY(strip,2)-strip.height,14));
     assert(!LAResolveActionStrip(width,NAN,132,3,&strip));
     assert(!LAResolveActionStrip(width,260,0,3,&strip));
     for (unsigned n=2;n<=8;n++) for (unsigned h=36;h<=72;h++) {
-        assert(LAResolveActionStrip(288,10,n*h,n,&strip) && near(strip.width,260));
-        assert(strip.height>0 && strip.height<=50 && strip.pitch-strip.height>=10);
-        assert(near(LAActionStripY(strip,n-1)+strip.height/2,10+(n-.5)*h));
+        assert(LAResolveActionStrip(288,260,n*h,n,&strip) && near(strip.width,260));
+        assert(near(strip.height,50) && near(strip.pitch-strip.height,10));
+        double sy=strip.pitch/h;
+        for (unsigned i=0;i<n;i++) {
+            double centerY=LAActionStripY(strip,i)+25;
+            assert(near(centerY,LAActionStripTop(strip)+sy*(i+.5)*h));
+            assert(near((centerY-LAActionStripTop(strip))/sy,(i+.5)*h));
+            assert(near(17*sy*(1/sy),17));
+        }
     }
-    puts("LOCATION_GLASS_MATH_OK fixed 300pt width, 3 native centers, 10pt gap");
+    puts("LOCATION_GLASS_MATH_OK 392 -> 454 (+62), 300x50, gap 10, bottom 14");
     return 0;
 }
