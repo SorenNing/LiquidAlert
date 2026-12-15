@@ -10,6 +10,7 @@
 #import <os/log.h>
 #import "LiquidAlertRuntime.h"
 #import "LiquidAlertGlassView.h"
+#import "LALocationGlassMath.h"
 
 // Layout translated from bilalgursen/liquid-glass GlassDialog (MIT).
 typedef void (^LAActionHandler)(UIAlertAction *);
@@ -744,6 +745,7 @@ static void LAUpdateNativeCard(UIAlertController *alert, LAConfig config, BOOL p
 @property(nonatomic) BOOL updating;
 @property(nonatomic) BOOL queued;
 @property(nonatomic) BOOL locationWidthLocked;
+@property(nonatomic) BOOL locationUsesWideGlass;
 @property(nonatomic) const char *locationWidthReason;
 @property(nonatomic) unsigned long traceID;
 @property(nonatomic) const char *lastRoute;
@@ -761,33 +763,6 @@ static id LAReadObject(id object, const char *method) {
     return ((id(*)(id,SEL))objc_msgSend)(object,selector);
 }
 
-// Reflow the live UIKit views, never scale their layers or replace a control.
-@interface LALocationFrame : NSObject
-@property(nonatomic,weak) UIView *view;
-@property(nonatomic,weak) UIView *parent;
-@property(nonatomic) CGFloat width;
-@property(nonatomic) CGFloat centerX;
-@property(nonatomic) CGRect originalInWindow;
-@property(nonatomic) BOOL expandsWithCard;
-@property(nonatomic) CGFloat appliedWidth;
-@property(nonatomic) CGFloat appliedCenterX;
-@property(nonatomic) BOOL changed;
-@end
-@implementation LALocationFrame
-@end
-
-@interface LALocationWidthEdit : NSObject
-@property(nonatomic,copy) NSArray<LALocationFrame *> *frames;
-@property(nonatomic) CGRect originalCard;
-@property(nonatomic) CGFloat originalScale;
-@property(nonatomic,weak) UIView *scaleReference;
-@property(nonatomic,weak) UIWindow *window;
-@end
-@implementation LALocationWidthEdit
-@end
-
-static BOOL LAWidthNear(CGFloat a, CGFloat b) { return fabs(a-b)<=1; }
-
 static BOOL LALocationRectUsable(CGRect r) {
     return !CGRectIsEmpty(r) && !CGRectIsInfinite(r) && isfinite(r.origin.x) &&
         isfinite(r.origin.y) && isfinite(r.size.width) && isfinite(r.size.height);
@@ -797,56 +772,18 @@ static CGRect LACardRectInWindow(UIView *view, UIWindow *window) {
     return window && view.window==window ? [view convertRect:view.bounds toView:window] : CGRectNull;
 }
 
-static BOOL LAWidthFitsAncestors(UIView *view, UIWindow *window, CGRect target) {
-    for (UIView *ancestor=view.superview; ancestor && ancestor!=window; ancestor=ancestor.superview) {
-        CGRect rect=LACardRectInWindow(ancestor,window);
-        if (!(CGRectGetMinX(rect)<=CGRectGetMinX(target)+1 && CGRectGetMaxX(rect)>=CGRectGetMaxX(target)-1)) return NO;
-    }
-    return YES;
-}
-
 static CGFloat LAHorizontalProjection(UIView *view, UIWindow *window) {
-    if (!view || !window || view.window!=window) return NAN;
-    CGPoint a=[view convertPoint:CGPointZero toView:window];
-    CGPoint b=[view convertPoint:CGPointMake(1,0) toView:window];
-    return b.x-a.x;
-}
-
-static BOOL LAFrameReflowCanEdit(UIView *view, UIWindow *window, CGRect rect) {
-    if (!view.superview || view.window!=window || !LALocationRectUsable(rect) ||
-        !CATransform3DIsAffine(view.layer.transform) ||
-        !CGPointEqualToPoint(view.layer.anchorPoint,CGPointMake(.5,.5))) return NO;
-    // A native presentation scale/translation is not a reason to reject layout.
-    // Require upright, uniform projection; do not edit any transforms.
+    if (!LALocationRectUsable(LACardRectInWindow(view,window)) || !CATransform3DIsAffine(view.layer.transform)) return NAN;
     CGPoint p=[view convertPoint:CGPointZero toView:window];
     CGPoint x=[view convertPoint:CGPointMake(1,0) toView:window];
     CGPoint y=[view convertPoint:CGPointMake(0,1) toView:window];
     CGFloat sx=x.x-p.x, sy=y.y-p.y;
-    return isfinite(sx) && isfinite(sy) && sx>0.15 && sx<4 &&
-        fabs(sx-sy)<.01 && fabs(x.y-p.y)<.01 && fabs(y.x-p.x)<.01;
-}
-
-static void LARestoreLocationWidth(LALocationWidthEdit *edit) {
-    NSMutableArray<LALocationFrame *> *owned=[NSMutableArray array];
-    for (LALocationFrame *saved in edit.frames) {
-        UIView *view=saved.view;
-        if (saved.changed && view && view.superview==saved.parent &&
-            LAWidthNear(CGRectGetWidth(view.bounds),saved.appliedWidth) &&
-            LAWidthNear(view.center.x,saved.appliedCenterX)) [owned addObject:saved];
-    }
-    for (LALocationFrame *saved in owned) {
-        UIView *view=saved.view;
-        CGRect bounds=view.bounds;
-        bounds.size.width=saved.width;
-        view.bounds=bounds;
-        CGPoint center=view.center;
-        center.x=saved.centerX;
-        view.center=center;
-    }
+    if (!(fabs(sx-sy)<.01 && fabs(x.y-p.y)<.01 && fabs(y.x-p.x)<.01)) return NAN;
+    return sx;
 }
 
 // Keep UIKit's headers and actions in their original hierarchy.
-// Decoration and optional width changes are both reversible.
+// The replacement decoration is fully reversible.
 @interface LANativeParts : NSObject
 @property(nonatomic,weak) UIView *outer;
 @property(nonatomic,weak) UIView *group;
@@ -854,8 +791,8 @@ static void LARestoreLocationWidth(LALocationWidthEdit *edit) {
 @property(nonatomic,weak) UIView *actions;
 @property(nonatomic,weak) UIView *backdrop;
 @property(nonatomic) CGRect backdropFrame;
-@property(nonatomic,strong) LALocationWidthEdit *widthEdit;
 @property(nonatomic,strong) UIView *decoration;
+@property(nonatomic,weak) UIView *decorationAnchor;
 @property(nonatomic,strong) UIVisualEffectView *glass;
 @property(nonatomic,strong) LAGlassPlatterFill *fill;
 @property(nonatomic,strong) LAGlassPlatterChrome *chrome;
@@ -958,160 +895,52 @@ static BOOL LASameNativeParts(LANativeParts *a, LANativeParts *b) {
         a.actions==b.actions && a.backdrop==b.backdrop;
 }
 
-static BOOL LAAddLocationFrame(NSMutableArray<LALocationFrame *> *frames, UIView *view, UIWindow *window,
-                               BOOL expandsWithCard) {
-    for (LALocationFrame *saved in frames) {
-        if (saved.view!=view) continue;
-        saved.expandsWithCard|=expandsWithCard;
-        return YES;
-    }
-    CGRect rect=LACardRectInWindow(view,window);
-    if (!LAFrameReflowCanEdit(view,window,rect)) return NO;
-    if (frames.count>=144) return NO;
-    LALocationFrame *saved=[LALocationFrame new];
-    saved.view=view;
-    saved.parent=view.superview;
-    saved.width=CGRectGetWidth(view.bounds);
-    saved.centerX=view.center.x;
-    saved.originalInWindow=rect;
-    saved.expandsWithCard=expandsWithCard;
-    [frames addObject:saved];
-    return YES;
-}
-
-// Include the native paths to each region, then the wide rows/labels within
-// those regions. Do not traverse inside the remote map or the native backdrop.
-static BOOL LACollectLocationRows(NSMutableArray<LALocationFrame *> *frames, UIView *root,
-                                  UIView *map, UIWindow *window, CGRect card) {
-    NSMutableArray<UIView *> *queue=[NSMutableArray arrayWithObject:root];
-    for (NSUInteger i=0;i<queue.count;i++) {
-        UIView *view=queue[i];
-        if (view==map || view.hidden || view.alpha<=0.01) continue;
-        CGRect rect=LACardRectInWindow(view,window);
-        CGFloat left=CGRectGetMinX(rect)-CGRectGetMinX(card), right=CGRectGetMaxX(card)-CGRectGetMaxX(rect);
-        BOOL centeredLabel=[view isKindOfClass:UILabel.class] && fabs(left-right)<=12;
-        BOOL centeredRow=left<=52 && right<=52 && fabs(left-right)<=24;
-        if (view!=root && LALocationRectUsable(rect) && left>=-2 && right>=-2 &&
-            (centeredLabel || centeredRow)) {
-            // Skip auxiliary rows that are not measurable yet; the essential
-            // header, map, backdrop and action paths remain mandatory.
-            if (LAFrameReflowCanEdit(view,window,rect) && !LAAddLocationFrame(frames,view,window,NO)) return NO;
-        }
-        if ([view isKindOfClass:UILabel.class] || [view isKindOfClass:UIVisualEffectView.class]) continue;
-        NSArray<UIView *> *subviews=view.subviews;
-        if (queue.count+subviews.count>144) return NO;
-        [queue addObjectsFromArray:subviews];
+// Widen only the decorative glass. Resizing UIKit's content carrier causes
+// Auto Layout and the remote map to anchor their fixed-width content at its left edge.
+static BOOL LALocationGlassFits(UIView *parent, UIWindow *window, CGRect target) {
+    for (UIView *view=parent; view && view!=window; view=view.superview) {
+        // A custom mask is not necessarily rectangular, even inside bounds.
+        if (view.maskView || view.layer.mask) return NO;
+        if ((view.clipsToBounds || view.layer.masksToBounds) &&
+            !CGRectContainsRect(CGRectInset(view.bounds,-.5,-.5),[view convertRect:target fromView:window])) return NO;
     }
     return YES;
 }
 
-static BOOL LAApplyLocationFrames(LALocationWidthEdit *edit, CGRect target, CGFloat scale) {
-    UIWindow *window=edit.window;
-    if (!window) return NO;
-    CGFloat ratio=scale/edit.originalScale;
-    // Validate every view and its parent basis before beginning a write.
-    for (LALocationFrame *saved in edit.frames) {
-        UIView *view=saved.view;
-        CGFloat projection=LAHorizontalProjection(view,window);
-        CGFloat parentProjection=LAHorizontalProjection(saved.parent,window);
-        if (view.superview!=saved.parent || !LAFrameReflowCanEdit(view,window,LACardRectInWindow(view,window)) ||
-            !(projection>.15 && projection<4 && parentProjection>.15 && parentProjection<4)) return NO;
-    }
-    CGFloat delta=target.size.width-edit.originalCard.size.width*ratio;
-    for (LALocationFrame *saved in edit.frames) {
-        UIView *view=saved.view;
-        // Center on the new glass, not on its leading edge. Keep the native
-        // content width so UIKit's narrower map/label internals stay centered.
-        CGFloat offset=CGRectGetMidX(saved.originalInWindow)-CGRectGetMidX(edit.originalCard);
-        CGFloat midX=CGRectGetMidX(target)+offset*ratio;
-        CGFloat newWidth=saved.width;
-        if (saved.expandsWithCard) {
-            CGFloat span=CGRectGetWidth(saved.originalInWindow)*ratio+delta;
-            newWidth=span/LAHorizontalProjection(view,window);
-        }
-        CGPoint center=view.center;
-        center.x=[view.superview convertPoint:CGPointMake(midX,CGRectGetMidY(saved.originalInWindow)) fromView:window].x;
-        CGRect bounds=view.bounds;
-        bounds.size.width=newWidth;
-        if (!CGRectEqualToRect(view.bounds,bounds)) view.bounds=bounds;
-        if (!CGPointEqualToPoint(view.center,center)) view.center=center;
-        saved.appliedWidth=newWidth;
-        saved.appliedCenterX=center.x;
-        saved.changed=YES;
-    }
-    return YES;
-}
-
-static BOOL LALocationWidthMatches(LANativeParts *parts, UIView *map, UIWindow *window, CGRect target) {
-    CGRect card=LACardRectInWindow(parts.backdrop,window);
-    if (!LALocationRectUsable(card) || !LAWidthNear(CGRectGetMinX(card),CGRectGetMinX(target)) ||
-        !LAWidthNear(CGRectGetWidth(card),CGRectGetWidth(target))) return NO;
-    UIView *group=parts.group, *header=parts.header, *actions=parts.actions;
-    if (!group || !header || !actions || !map || ![map isDescendantOfView:group]) return NO;
-    for (UIView *view in @[group,header,actions,map]) {
-        CGRect rect=LACardRectInWindow(view,window);
-        if (!(LALocationRectUsable(rect) && CGRectGetWidth(rect)<=CGRectGetWidth(card)+2 &&
-              fabs(CGRectGetMidX(rect)-CGRectGetMidX(card))<=6 && LAWidthFitsAncestors(view,window,rect))) return NO;
-    }
-    CGRect mapRect=LACardRectInWindow(map,window), actionRect=LACardRectInWindow(actions,window);
-    return CGRectGetMaxY(mapRect)<=CGRectGetMinY(actionRect)+2;
-}
-
-static LALocationWidthEdit *LAPlanLocationReflow(UIView *root, LANativeParts *parts, UIView *map,
-                                                 const char **reason) {
-    UIWindow *window=root.window;
-    CGRect safe=UIEdgeInsetsInsetRect(window.bounds,window.safeAreaInsets);
-    CGRect card=LACardRectInWindow(parts.backdrop,window);
-    CGFloat scale=LAHorizontalProjection(parts.group,window);
-    CGFloat width=MIN(LACardWidth,CGRectGetWidth(safe)-32)*scale;
+static UIView *LALocationGlassMount(UIView *root, LANativeParts *parts, UIView *map,
+                                    UIView *__autoreleasing *anchor, CGRect *frame, const char **reason) {
     *reason="location-width-geometry";
-    if (!LALocationRectUsable(card) || !LALocationRectUsable(safe) || !(scale>.15 && scale<4) ||
-        !(width>CGRectGetWidth(card)+1)) return nil;
-    CGRect target=card;
-    target.origin.x=CGRectGetMidX(safe)-width/2;
-    target.size.width=width;
-    if (fabs(CGRectGetMidX(card)-CGRectGetMidX(target))>16) return nil;
-    NSMutableArray<LALocationFrame *> *frames=[NSMutableArray array];
-    UIView *group=parts.group;
-    UIView *header=parts.header, *actions=parts.actions, *backdrop=parts.backdrop;
-    if (!group || !header || !actions || !backdrop || !map) return nil;
-    *reason="location-width-carrier";
-    for (UIView *view=group;;view=view.superview) {
-        if (!view || view==window || !LAAddLocationFrame(frames,view,window,YES)) return nil;
-        if (LAWidthFitsAncestors(view,window,target)) break;
-        UIView *parent=view.superview;
-        if (!parent || parent==window || parent==root.superview.superview) return nil;
-        // The alert root or its immediate width-limited wrapper may own the
-        // system card width. Never resize a full presentation container.
-        CGRect carrier=LACardRectInWindow(parent,window);
-        if (!LALocationRectUsable(carrier) || CGRectGetWidth(carrier)<CGRectGetWidth(card)-2 ||
-            CGRectGetWidth(carrier)>=CGRectGetWidth(target) ||
-            fabs(CGRectGetMidX(carrier)-CGRectGetMidX(card))>16) return nil;
+    UIWindow *window=root.window;
+    CGRect card=LACardRectInWindow(parts.backdrop,window);
+    CGRect safe=UIEdgeInsetsInsetRect(window.bounds,window.safeAreaInsets);
+    CGFloat scale=LAHorizontalProjection(parts.backdrop,window);
+    if (!LALocationRectUsable(card) || !LALocationRectUsable(safe) || !(scale>.15 && scale<4)) return nil;
+    CGFloat center=CGRectGetMidX(card);
+    CGFloat width=LALocationGlassWidth(center,CGRectGetWidth(card),CGRectGetMinX(safe),CGRectGetMaxX(safe),scale,LACardWidth);
+    if (width<=CGRectGetWidth(card)+1) return nil;
+    *reason="location-width-content-axes";
+    for (UIView *native in @[parts.header,parts.actions,map]) {
+        CGRect rect=LACardRectInWindow(native,window);
+        if (!LALocationRectUsable(rect) || fabs(CGRectGetMidX(rect)-center)>4*scale ||
+            CGRectGetWidth(rect)>CGRectGetWidth(card)+2*scale) return nil;
     }
-    *reason="location-width-regions";
-    for (UIView *region in @[header,actions,backdrop,map]) {
-        for (UIView *view=region; view!=group; view=view.superview) {
-            // The backdrop and its enclosing path must both fit the wide glass.
-            // Native content keeps its original width, even under a shared wrapper.
-            BOOL expandsWithCard=region==backdrop;
-            if (!view || ![view isDescendantOfView:group] ||
-                !LAAddLocationFrame(frames,view,window,expandsWithCard)) return nil;
+    // The same center and height as the native backdrop; no subview geometry writes.
+    CGRect target=CGRectInset(card,-(width-CGRectGetWidth(card))/2,0);
+    *reason="location-width-clipped";
+    // Prefer the original drawing slot. If an inner stock-width wrapper clips
+    // the glass, use the first viable ancestor inside this same alert root.
+    for (UIView *branch=parts.backdrop; branch && branch!=root; branch=branch.superview) {
+        UIView *parent=branch.superview;
+        if (!parent || parent==window) break;
+        CGRect projected=[parent convertRect:target fromView:window];
+        if (LALocationRectUsable(projected) && LALocationGlassFits(parent,window,target)) {
+            *anchor=branch;
+            *frame=projected;
+            *reason="location-glass-centered";
+            return parent;
         }
     }
-    if (!LACollectLocationRows(frames,header,map,window,card) || !LACollectLocationRows(frames,actions,map,window,card)) return nil;
-    [frames sortUsingComparator:^NSComparisonResult(LALocationFrame *a,LALocationFrame *b) {
-        NSUInteger ad=0,bd=0;
-        for (UIView *v=a.view; v && v!=window; v=v.superview) ad++;
-        for (UIView *v=b.view; v && v!=window; v=v.superview) bd++;
-        return ad<bd ? NSOrderedAscending : (ad>bd ? NSOrderedDescending : NSOrderedSame);
-    }];
-    LALocationWidthEdit *edit=[LALocationWidthEdit new];
-    edit.frames=frames;
-    edit.originalCard=card;
-    edit.originalScale=scale;
-    edit.scaleReference=group;
-    edit.window=window;
-    return edit;
+    return nil;
 }
 
 static void LARestoreNativeParts(UIAlertController *alert) {
@@ -1130,7 +959,6 @@ static void LARestoreNativeParts(UIAlertController *alert) {
     if (parts.backdrop.hidden) parts.backdrop.hidden=parts.backdropWasHidden;
     [parts.chrome detach];
     [parts.decoration removeFromSuperview];
-    LARestoreLocationWidth(parts.widthEdit);
     [CATransaction commit];
 }
 
@@ -1157,7 +985,7 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
     LANativeParts *parts=objc_getAssociatedObject(alert,&kNativeParts);
     if (parts && (!next || parts.outer!=next.outer || parts.group!=next.group ||
         parts.header!=next.header || parts.actions!=next.actions || parts.backdrop!=next.backdrop ||
-        parts.mapViewport!=next.mapViewport || parts.decoration.superview!=next.backdrop.superview)) {
+        parts.mapViewport!=next.mapViewport)) {
         LARestoreNativeParts(alert);
         parts=nil;
         LANativeParts *restored=LAResolveNativeParts(alert.viewIfLoaded,map!=nil,failure,backdropClass);
@@ -1165,52 +993,28 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
         restored.mapViewport=map;
         next=restored;
     }
+    UIView *backdrop=next.backdrop;
+    UIView *anchor=backdrop;
+    UIView *parent=backdrop.superview;
+    CGRect glassFrame=next.backdropFrame;
+    LAPresentation *state=objc_getAssociatedObject(alert,&kPresentation);
+    BOOL wideGlass=NO;
     if (map) {
-        UIView *root=alert.viewIfLoaded;
-        UIWindow *window=root.window;
-        CGRect safe=UIEdgeInsetsInsetRect(window.bounds,window.safeAreaInsets);
-        LAPresentation *state=objc_getAssociatedObject(alert,&kPresentation);
-        LALocationWidthEdit *widthEdit=parts.widthEdit;
         const char *reason=state.locationWidthReason ?: "location-width-late";
-        // Failed early probes do not close the sizing window. Only a validated
-        // placement or viewDidAppear seals the width for this presentation.
-        if (!widthEdit && !state.locationWidthLocked) widthEdit=LAPlanLocationReflow(root,next,map,&reason);
-        if (widthEdit) {
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-            CGFloat scale=LAHorizontalProjection(widthEdit.scaleReference,window);
-            CGFloat width=MIN(LACardWidth,CGRectGetWidth(safe)-32)*scale;
-            CGRect target=CGRectMake(CGRectGetMidX(safe)-width/2,0,width,1);
-            BOOL safeWidth=widthEdit.window==window && LALocationRectUsable(safe) &&
-                LALocationRectUsable(target) && CGRectGetWidth(target)<=CGRectGetWidth(safe);
-            BOOL edited=safeWidth && LAApplyLocationFrames(widthEdit,target,scale);
-            LANativeParts *layout=edited ? LAResolveNativeParts(root,YES,NULL,NULL) : nil;
-            if (!LASameNativeParts(next,layout) || !LALocationWidthMatches(layout,map,window,target)) {
-                reason=edited ? "location-width-validation" : "location-width-projection";
-                LARestoreLocationWidth(widthEdit);
-                widthEdit=nil;
-                layout=LAResolveNativeParts(root,YES,failure,backdropClass);
-            } else {
-                reason="location-width-reflow";
-                state.locationWidthLocked=YES;
+        // Do not start a width change after appearance. Existing wide glass
+        // follows later UIKit layout passes without touching any native frames.
+        if (state && (!state.locationWidthLocked || state.locationUsesWideGlass)) {
+            UIView *mount=LALocationGlassMount(alert.viewIfLoaded,next,map,&anchor,&glassFrame,&reason);
+            if (mount) {
+                parent=mount;
+                wideGlass=YES;
             }
-            [CATransaction commit];
-            if (parts) parts.widthEdit=widthEdit;
-            if (!LASameNativeParts(next,layout)) return NO;
-            layout.mapViewport=map;
-            next=layout;
         }
         state.locationWidthReason=reason;
         if (layoutReason) *layoutReason=reason;
-        if (!parts) next.widthEdit=widthEdit;
     }
-    UIView *backdrop=next.backdrop;
-    UIView *parent=backdrop.superview;
     if (failure) *failure="location-backdrop-unavailable";
-    if (!parent || (!parts && backdrop.hidden)) {
-        if (!parts) LARestoreLocationWidth(next.widthEdit);
-        return NO;
-    }
+    if (!parent || anchor.superview!=parent || (!parts && backdrop.hidden)) return NO;
     BOOL dark=alert.traitCollection.userInterfaceStyle==UIUserInterfaceStyleDark;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -1220,7 +1024,7 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
         parts.originalMapRadius=map.layer.cornerRadius;
         parts.originalMapCurve=map.layer.cornerCurve;
         parts.mapWasClipped=map.clipsToBounds;
-        parts.decoration=[[UIView alloc] initWithFrame:next.backdropFrame];
+        parts.decoration=[[UIView alloc] initWithFrame:glassFrame];
         parts.decoration.userInteractionEnabled=NO;
         parts.decoration.accessibilityElementsHidden=YES;
         parts.glass=[[UIVisualEffectView alloc] initWithEffect:nil];
@@ -1229,11 +1033,15 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
         parts.glass.layer.cornerCurve=kCACornerCurveContinuous;
         parts.chrome=[LAGlassPlatterChrome new];
         [parts.decoration addSubview:parts.glass];
-        [parent insertSubview:parts.decoration belowSubview:backdrop];
         objc_setAssociatedObject(alert,&kNativeParts,parts,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    if (parts.decoration.superview!=parent || parts.decorationAnchor!=anchor) {
+        [parts.chrome detach];
+        [parent insertSubview:parts.decoration belowSubview:anchor];
+        parts.decorationAnchor=anchor;
+    }
     [parts.fill applyToView:parts.glass dark:dark transparency:config.glassTransparency];
-    if (!CGRectEqualToRect(parts.decoration.frame,next.backdropFrame)) parts.decoration.frame=next.backdropFrame;
+    if (!CGRectEqualToRect(parts.decoration.frame,glassFrame)) parts.decoration.frame=glassFrame;
     CGRect body=parts.decoration.bounds;
     if (!CGRectEqualToRect(parts.glass.frame,body)) parts.glass.frame=body;
     CGFloat radius=MIN(config.cornerRadius,MIN(body.size.width,body.size.height)/2.0);
@@ -1241,6 +1049,7 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
     [parts.chrome applyToView:parts.decoration body:body radius:radius dark:dark config:config];
     BOOL attached=parts.decoration.superview==parent && parts.decoration.window==backdrop.window;
     if (attached && !backdrop.hidden) backdrop.hidden=YES;
+    if (attached && wideGlass) state.locationUsesWideGlass=YES;
     if (attached && map && !parts.mapRounded) {
         CGFloat mapRadius=MIN(16,MIN(map.bounds.size.width,map.bounds.size.height)/2);
         parts.appliedMapRadius=mapRadius;

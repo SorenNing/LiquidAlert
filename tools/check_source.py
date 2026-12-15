@@ -313,7 +313,7 @@ def check_native_routes() -> None:
                      "[header isDescendantOfView:surface]", "parts.decoration.userInteractionEnabled=NO",
                      "parts.backdrop.hidden=parts.backdropWasHidden", "[parts.decoration removeFromSuperview]"):
         assert required in native, required
-    assert native.index("belowSubview:backdrop") < native.index("backdrop.hidden=YES")
+    assert native.index("belowSubview:anchor") < native.index("backdrop.hidden=YES")
     assert re.search(r"if \(attached && !backdrop.hidden\) backdrop.hidden=YES", native)
     assert "prepareForDismissal" not in native and "dismissViewController" not in native
     teardown = src.split("static void LADidDisappear(", 1)[1].split("static void LAContentChanged(", 1)[0]
@@ -337,28 +337,30 @@ def check_native_routes() -> None:
     assert 'UIBlurEffect' not in location and 'UIBlurEffect.class' in generic
     assert 'location ? [surface convertRect:bounds toView:parent] : surface.frame' in resolver
     assert 'LAResolveNativeParts(alert.viewIfLoaded,map!=nil,failure,backdropClass)' in native
-    assert 'initWithFrame:next.backdropFrame' in native
+    assert 'initWithFrame:glassFrame' in native
     assert '[map isDescendantOfView:next.backdrop]' in native
     assert '[next.backdrop isDescendantOfView:map]' in native
-    width = src.split("@interface LALocationFrame", 1)[1].split("// Keep UIKit's headers", 1)[0]
-    assert 'bounds.size.width=saved.width;' in width
-    assert 'fabs(sx-sy)<.01' in width and 'view.transform=' not in width
-    assert 'MIN(LACardWidth,CGRectGetWidth(safe)-32)' in native
-    assert 'LAScaleLocationGroup' not in src and 'location-width-scaled' not in src
-    assert 'CGAffineTransformMakeScale' not in width + native
-    reflow = native.split('static BOOL LAApplyLocationFrames(', 1)[1].split('static BOOL LALocationWidthMatches(', 1)[0]
-    assert 'CGFloat midX=CGRectGetMidX(target)+offset*ratio;' in reflow
-    assert 'CGFloat newWidth=saved.width;' in reflow and 'if (saved.expandsWithCard)' in reflow
-    assert 'newWidth=span/LAHorizontalProjection(view,window);' in reflow
-    assert 'BOOL expandsWithCard=region==backdrop;' in native
-    assert 'LAAddLocationFrame(frames,view,window,NO)' in native
-    assert 'fabs(CGRectGetMidX(rect)-CGRectGetMidX(card))<=6' in native
-    assert 'CGPointMake(midX,CGRectGetMidY(saved.originalInWindow))' in reflow
-    assert 'view.bounds=bounds;' in native and 'view.center=center;' in native
-    assert 'for (UIView *region in @[header,actions,backdrop,map])' in native
-    assert 'LARestoreLocationWidth(parts.widthEdit)' in native
-    assert 'if (!widthEdit && !state.locationWidthLocked)' in native and 'location-width-reflow' in native
-    assert 'location-width-carrier' in native and 'location-width-validation' in native
+    mount = native.split('static UIView *LALocationGlassMount(', 1)[1].split('static void LARestoreNativeParts(', 1)[0]
+    assert 'for (UIView *native in @[parts.header,parts.actions,map])' in mount
+    assert 'CGFloat center=CGRectGetMidX(card);' in mount and 'LALocationGlassWidth(center,' in mount
+    assert 'CGRectInset(card,-(width-CGRectGetWidth(card))/2,0)' in mount
+    assert 'LALocationGlassFits(parent,window,target)' in mount and 'branch!=root' in mount
+    assert 'view.layer.masksToBounds' in native and 'view.layer.mask' in native
+    assert 'location-glass-centered' in native and 'location-width-clipped' in native
+    assert '(!state.locationWidthLocked || state.locationUsesWideGlass)' in native
+    assert 'if (attached && wideGlass) state.locationUsesWideGlass=YES;' in native
+    assert 'LALocationFrame' not in src and 'LAScaleLocationGroup' not in src
+    assert not re.search(r'\.(bounds|center|transform|frame)\s*=(?!=)', mount)
+    assert not re.search(r'(map|group|header|actions|backdrop)\.(bounds|center|transform|frame)\s*=(?!=)', native)
+    assert 'CGAffineTransformMakeScale' not in native and '[map removeFromSuperview]' not in native
+    cc = shutil.which('cc') or shutil.which('clang')
+    if not cc:
+        raise RuntimeError('C compiler required for location glass geometry checks')
+    with tempfile.TemporaryDirectory() as td:
+        exe = str(Path(td) / 'location-glass')
+        subprocess.run([cc, '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', str(root / 'Sources'),
+                        str(root / 'tools/test_location_glass.c'), '-lm', '-o', exe], check=True)
+        subprocess.run([exe], check=True)
     did_appear = src.split('static void LADidAppear(',1)[1].split('static void LADidLayout(',1)[0]
     assert did_appear.index('state.locationWidthLocked=YES;') < did_appear.index('LAApplyPresentation(')
     assert 'animateAlongsideTransition' not in did_appear
