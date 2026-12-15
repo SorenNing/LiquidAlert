@@ -436,6 +436,17 @@ def check_native_routes() -> None:
     follow_up = align.split('static void LACheckMapAfterLayout(',1)[1]
     assert 'state.closing' in follow_up and 'objc_getAssociatedObject(current,&kNativeParts)!=active' in follow_up
     assert 'LACheckMapAfterLayout(alert,parts,state);' in native
+    probe = native.split('static void LARecordMapTree(',1)[1].split('static void LACheckMapAfterLayout(',1)[0]
+    assert src.count('LARecordMapTree(')==2 and '@[@40,@250,@850]' in follow_up
+    assert 'LARecordMapTree(active.mapViewport,state.traceID,(long)delay.integerValue);' in follow_up
+    assert follow_up.index('if (gDesktop && config.desktopDiagnostics && why)') < follow_up.index('LARecordMapTree(')
+    for marker in ('map-host=', 'map-tree=', 'object_getClassName', 'CGRectGetWidth', 'child.layer==sub',
+                   'view.subviews', 'layer.sublayers', 'maxNodes=32', 'maxLines=4', 'lengthOfBytesUsingEncoding'):
+        assert marker in probe
+    assert not re.search(r'\.(?:delegate|superview|superlayer|text|title|contents|description|accessibilityLabel|image)\b|'
+                         r'\.[a-zA-Z]+\s*=(?!=)|layoutIfNeeded|setNeedsLayout|LASetMapSpan|addSubview|addSublayer|'
+                         r'coordinate|currentLocation|locationManager|valueForKey|dispatch_after|%[@p]', probe)
+    print('[OK] Location-only, opt-in class/width diagnostics with bounded traversal')
     assert not re.search(r'LAApplyPresentation|LAUpdateNativeAction|LAUpdateLocationDenial|LAExtendLocationBottom|LACenterLocationCard|setTitleColor|addSubview|\.transform\s*=', surfaces+follow_up)
     assert not re.search(r'addSubview|addTarget|sendActions|addGestureRecognizer|\.transform\s*=', align)
     assert 'CGAffineTransformMakeScale' not in native and '[map removeFromSuperview]' not in native
