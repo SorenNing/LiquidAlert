@@ -556,12 +556,28 @@ static void LAPlayAlertEntrance(CALayer *layer, BOOL native) {
     NSUInteger count=self.buttons.count;
     if (count) {
         if (y>23) y+=26;
-        for (NSUInteger i=0;i<count;i++) {
-            CGFloat row=LAButtonStackRowY(y,(unsigned)i);
-            self.buttons[i].frame=CGRectMake(LAButtonSideInset,row,buttonWidth,LAButtonHeight);
+        CGFloat available=buttonWidth-LAButtonSpacing;
+        CGFloat leading=available*0.5;
+        BOOL horizontal=count==2 && !self.actionSheet && available>0;
+        if (horizontal) {
+            CGFloat a=ceil([self.buttons[0] sizeThatFits:CGSizeMake(CGFLOAT_MAX,LAButtonHeight)].width)+40;
+            CGFloat b=ceil([self.buttons[1] sizeThatFits:CGSizeMake(CGFLOAT_MAX,LAButtonHeight)].width)+40;
+            if (a+b>available) horizontal=NO;
+            else leading=MIN(MAX(leading,a), available-b);
         }
-        y=LAButtonStackBottom(y,(unsigned)count);
-    } else y+=LAButtonSideInset;
+        BOOL rtl=self.effectiveUserInterfaceLayoutDirection==UIUserInterfaceLayoutDirectionRightToLeft;
+        for (NSUInteger i=0;i<count;i++) {
+            CGFloat x=LAButtonSideInset, width=buttonWidth, row=y;
+            if (horizontal) {
+                x+=i==0 ? 0 : leading+LAButtonSpacing;
+                width=i==0 ? leading : available-leading;
+                if (rtl) x=w-x-width;
+            } else row+=i*(LAButtonHeight+LAButtonSpacing);
+            self.buttons[i].frame=CGRectMake(x,row,width,LAButtonHeight);
+        }
+        y+=LAButtonHeight+(horizontal ? 0 : (count-1)*(LAButtonHeight+LAButtonSpacing));
+    }
+    y+=14;
     CGFloat h=MIN(y,MAX(1,size.height-32));
     CGFloat top=CGRectGetMidY(safe)-h/2;
     self.card.frame=CGRectMake(round(CGRectGetMidX(safe)-w/2),round(top),w,h);
@@ -797,16 +813,6 @@ static CGFloat LAHorizontalProjection(UIView *view, UIWindow *window) {
     return sx;
 }
 
-@interface LACapsuleRowEdit : NSObject
-@property(nonatomic,weak) UIView *view;
-@property(nonatomic,weak) UIView *parent;
-@property(nonatomic) CGRect original;
-@property(nonatomic) CGRect applied;
-@property(nonatomic) CGFloat rowShift;
-@end
-@implementation LACapsuleRowEdit
-@end
-
 // Keep UIKit's headers and actions in their original hierarchy.
 // The replacement decoration is fully reversible.
 @interface LANativeParts : NSObject
@@ -822,11 +828,6 @@ static CGFloat LAHorizontalProjection(UIView *view, UIWindow *window) {
 @property(nonatomic,strong) LAGlassPlatterFill *fill;
 @property(nonatomic,strong) LAGlassPlatterChrome *chrome;
 @property(nonatomic,copy) NSArray<CALayer *> *actionCapsules;
-@property(nonatomic,copy) NSArray<LACapsuleRowEdit *> *rowEdits;
-@property(nonatomic,copy) NSArray<NSValue *> *standardCapsuleFrames;
-@property(nonatomic) CGRect standardCapsuleBase;
-@property(nonatomic) CGRect standardCapsuleCard;
-@property(nonatomic) CGRect standardCapsuleMap;
 @property(nonatomic,weak) CALayer *entryLayer;
 @property(nonatomic,weak) UIView *mapViewport;
 @property(nonatomic) BOOL mapRounded;
@@ -975,201 +976,42 @@ static UIView *LALocationGlassMount(UIView *root, LANativeParts *parts, UIView *
     return nil;
 }
 
-// Own only vertical frames changed by this layout; controls and callbacks stay native.
-static void LAWriteNativeRowFrame(UIView *view, CGRect frame) {
-    if (CGRectEqualToRect(view.frame,frame)) return;
-    BOOL autoresizes=view.autoresizesSubviews;
-    view.autoresizesSubviews=NO;
-    view.frame=frame;
-    view.autoresizesSubviews=autoresizes;
-}
-
-static void LARestoreCapsuleRows(LANativeParts *parts) {
-    for (LACapsuleRowEdit *edit in parts.rowEdits) {
-        UIView *view=edit.view;
-        if (!view) continue;
-        if (edit.rowShift!=0) {
-            if (CGAffineTransformEqualToTransform(view.transform,CGAffineTransformMakeTranslation(0,edit.rowShift)))
-                view.transform=CGAffineTransformIdentity;
-        } else if (view.superview==edit.parent && CGRectEqualToRect(view.frame,edit.applied)) {
-            LAWriteNativeRowFrame(view,edit.original);
-        }
-    }
-    parts.rowEdits=nil;
-    parts.standardCapsuleFrames=nil;
-}
-
+// The location backdrop already owns a full-width, noninteractive drawing
+// surface. Paint its action area without touching UIKit rows, titles or hit tests.
 static void LAClearNativeActionCapsules(LANativeParts *parts) {
-    LARestoreCapsuleRows(parts);
     for (CALayer *pill in parts.actionCapsules) [pill removeFromSuperlayer];
     parts.actionCapsules=nil;
 }
 
-static BOOL LAPlanCapsuleRowEdit(NSMutableArray<LACapsuleRowEdit *> *edits, UIView *view, CGRect frame) {
-    if (!view.superview || !CGAffineTransformIsIdentity(view.transform) ||
-        !CATransform3DIsIdentity(view.layer.transform) || !LALocationRectUsable(frame)) return NO;
-    if (CGRectEqualToRect(frame,view.frame)) return YES;
-    LACapsuleRowEdit *edit=[LACapsuleRowEdit new];
-    edit.view=view; edit.parent=view.superview; edit.original=view.frame; edit.applied=frame;
-    // Translate the existing row (including hit testing), leaving Auto Layout's frame alone.
-    if (CGRectGetMinY(frame)!=CGRectGetMinY(edit.original)) {
-        if (!CGSizeEqualToSize(frame.size,edit.original.size)) return NO;
-        edit.rowShift=CGRectGetMinY(frame)-CGRectGetMinY(edit.original);
-    }
-    [edits addObject:edit];
-    return YES;
-}
-
-// Measure labels and the actual native row carriers, not the action array's ordering.
-// Use the card's coordinate system for the pills, and only translate native rows vertically.
-static BOOL LAPlanNativeCapsuleRows(UIAlertController *alert, LANativeParts *parts, CGRect *cardFrame,
-                                    NSArray<NSValue *> **outFrames) {
-    UIView *sequence=parts.actions, *card=parts.decoration, *map=parts.mapViewport;
-    UIView *mount=card.superview;
-    UIWindow *window=card.window;
-    CGRect base=card.bounds;
-    if (!window || window!=sequence.window || !mount || !map || map.window!=window || !LALocationRectUsable(base)) return NO;
-    NSUInteger count=alert.actions.count;
-    CGFloat width=LAButtonStackWidth(CGRectGetWidth(base));
-    if (count<2 || count>8 || width<40) return NO;
-    NSDictionary<NSString *,UILabel *> *labels=LAActionLabelsInSequence(sequence);
-    NSMutableArray<UILabel *> *ordered=[NSMutableArray arrayWithCapacity:count];
-    for (UIAlertAction *action in alert.actions) {
-        UILabel *label=action.title.length ? labels[action.title] : nil;
-        if (!label || label.window!=window || [ordered containsObject:label]) return NO;
-        [ordered addObject:label];
-    }
-    [ordered sortUsingComparator:^NSComparisonResult(UILabel *a, UILabel *b) {
-        CGFloat y1=CGRectGetMidY([a convertRect:a.bounds toView:card]);
-        CGFloat y2=CGRectGetMidY([b convertRect:b.bounds toView:card]);
-        return y1<y2 ? NSOrderedAscending : (y1>y2 ? NSOrderedDescending : NSOrderedSame);
-    }];
-    UIView *container=ordered.firstObject.superview;
-    while (container && container!=sequence) {
-        BOOL shared=YES;
-        for (UILabel *label in ordered) if (![label isDescendantOfView:container]) { shared=NO; break; }
-        if (shared) break;
-        container=container.superview;
-    }
-    if (!container || (container!=sequence && ![container isDescendantOfView:sequence])) return NO;
-    NSMutableArray<LACapsuleRowEdit *> *edits=[NSMutableArray array];
-    NSMutableSet<UIView *> *used=[NSMutableSet set];
-    NSMutableArray<NSValue *> *frames=[NSMutableArray arrayWithCapacity:count];
-    CGRect mapRect=[map convertRect:map.bounds toView:card];
-    if (!LALocationRectUsable(mapRect)) return NO;
-    CGFloat first=CGRectGetMaxY(mapRect)+LAButtonSpacing;
-    CGFloat previous=-CGFLOAT_MAX;
-    for (NSUInteger i=0;i<count;i++) {
-        UILabel *label=ordered[i];
-        UIView *row=label;
-        while (row.superview && row.superview!=container) row=row.superview;
-        if (row==label || row.superview!=container || [used containsObject:row]) return NO;
-        [used addObject:row];
-        CGRect text=[label convertRect:label.bounds toView:card];
-        CGRect rowRect=[row convertRect:row.bounds toView:card];
-        CGFloat center=CGRectGetMidY(text);
-        if (!LALocationRectUsable(text) || !LALocationRectUsable(rowRect) ||
-            CGRectGetHeight(rowRect)<30 || CGRectGetHeight(rowRect)>60 || center-previous<30 ||
-            fabs(CGRectGetMidX(text)-CGRectGetMidX(base))>6 ||
-            fabs(CGRectGetMidY(rowRect)-center)>8 || CGRectGetMinY(rowRect)<CGRectGetMaxY(mapRect)-2) return NO;
-        CGFloat y=LAButtonStackRowY(first,(unsigned)i);
-        CGRect pill=CGRectMake(CGRectGetMinX(base)+LAButtonSideInset,y,width,LAButtonHeight);
-        CGRect targetRow=CGRectOffset(rowRect,0,CGRectGetMidY(pill)-center);
-        CGRect local=[container convertRect:targetRow fromView:card];
-        CGRect current=row.frame;
-        current.origin.y=CGRectGetMinY(local);
-        if (!LAPlanCapsuleRowEdit(edits,row,current) ||
-            !CGRectContainsRect(CGRectInset(pill,-1,0),CGRectOffset(text,0,CGRectGetMidY(pill)-center))) return NO;
-        [frames addObject:[NSValue valueWithCGRect:pill]];
-        previous=center;
-    }
-    CGRect last=frames.lastObject.CGRectValue;
-    CGRect resized=base;
-    resized.size.height=LALocationCardHeight(CGRectGetHeight(base),CGRectGetMaxY(mapRect)-CGRectGetMinY(base),(unsigned)count);
-    CGRect safe=UIEdgeInsetsInsetRect(window.bounds,window.safeAreaInsets);
-    CGRect projected=[card convertRect:resized toView:window];
-    if (!CGRectContainsRect(CGRectInset(safe,-1,-1),projected) || !LALocationGlassFits(mount,window,projected)) return NO;
-    // Expand hit-test carriers only downward, keeping their origins and all other content fixed.
-    CGPoint lastBottom=CGPointMake(CGRectGetMidX(last),CGRectGetMaxY(last));
-    UIView *root=alert.viewIfLoaded;
-    BOOL reachedRoot=NO;
-    for (UIView *view=container;view && view!=window;view=view.superview) {
-        CGFloat needed=[view convertPoint:lastBottom fromView:card].y-CGRectGetMaxY(view.bounds);
-        if (!isfinite(needed) || needed>180) return NO;
-        if (view==root) reachedRoot=YES;
-        if (needed<=.25) continue;
-        if (reachedRoot || view.maskView || view.layer.mask) return NO; // leave presentation hosts alone
-        CGRect frame=view.frame;
-        frame.size.height+=needed;
-        if (!LAPlanCapsuleRowEdit(edits,view,frame)) return NO;
-    }
-    if (!reachedRoot) return NO;
-    for (LACapsuleRowEdit *edit in edits.reverseObjectEnumerator) {
-        if (edit.rowShift!=0) edit.view.transform=CGAffineTransformMakeTranslation(0,edit.rowShift);
-        else LAWriteNativeRowFrame(edit.view,edit.applied);
-    }
-    parts.rowEdits=edits;
-    // Verify the actual centers and unchanged map before drawing anything.
-    BOOL valid=CGRectEqualToRect(mapRect,[map convertRect:map.bounds toView:card]);
-    for (NSUInteger i=0;i<count && valid;i++) {
-        UILabel *label=ordered[i];
-        CGRect rect=[label convertRect:label.bounds toView:card];
-        valid=fabs(CGRectGetMidY(rect)-CGRectGetMidY(frames[i].CGRectValue))<1;
-    }
-    if (!valid) { LARestoreCapsuleRows(parts); return NO; }
-    *cardFrame=[mount convertRect:resized fromView:card];
-    *outFrames=frames;
-    return YES;
-}
-
-static BOOL LAHasAppliedCapsuleLayout(UIAlertController *alert, LANativeParts *parts) {
-    UIView *card=parts.decoration, *map=parts.mapViewport;
-    if (!parts.standardCapsuleFrames.count || parts.standardCapsuleFrames.count!=alert.actions.count ||
-        !CGRectEqualToRect(card.frame,parts.standardCapsuleCard) ||
-        !CGRectEqualToRect([map convertRect:map.bounds toView:card],parts.standardCapsuleMap)) return NO;
-    for (LACapsuleRowEdit *edit in parts.rowEdits) {
-        UIView *view=edit.view;
-        if (!view || view.superview!=edit.parent || !CGRectEqualToRect(view.frame,edit.applied)) return NO;
-    }
-    return YES;
-}
-
 static BOOL LAUpdateNativeActionCapsules(UIAlertController *alert, LANativeParts *parts, BOOL enabled, BOOL dark) {
     if (!enabled) { LAClearNativeActionCapsules(parts); return NO; }
-    UIView *card=parts.decoration;
-    CGRect base=card.frame, frame=base;
-    NSArray<NSValue *> *frames=nil;
-    if (LAHasAppliedCapsuleLayout(alert,parts)) {
-        frames=parts.standardCapsuleFrames;
-        frame=parts.standardCapsuleCard;
-    } else {
-        LARestoreCapsuleRows(parts);
-        if (LAPlanNativeCapsuleRows(alert,parts,&frame,&frames)) {
-            UIView *map=parts.mapViewport;
-            parts.standardCapsuleFrames=frames;
-            parts.standardCapsuleBase=base;
-            parts.standardCapsuleCard=frame;
-            parts.standardCapsuleMap=[map convertRect:map.bounds toView:card];
-        }
-    }
-    if (!frames.count) { LAClearNativeActionCapsules(parts); return NO; }
-    if (!CGRectEqualToRect(frame,card.frame)) card.frame=frame;
-    CALayer *host=parts.glass.contentView.layer;
-    if (parts.actionCapsules.count!=frames.count) {
-        for (CALayer *pill in parts.actionCapsules) [pill removeFromSuperlayer];
-        NSMutableArray<CALayer *> *pills=[NSMutableArray arrayWithCapacity:frames.count];
-        for (NSUInteger i=0;i<frames.count;i++) [pills addObject:[CALayer layer]];
+    UIView *card=parts.decoration, *sequence=parts.actions;
+    NSUInteger count=alert.actions.count;
+    if (!card.window || sequence.window!=card.window || count<2 || count>8) return NO;
+    CGRect area=[sequence convertRect:sequence.bounds toView:card];
+    CGRect body=card.bounds;
+    LAActionStrip strip;
+    if (!LALocationRectUsable(area) || !LALocationRectUsable(body) ||
+        !LAResolveActionStrip(CGRectGetWidth(body),CGRectGetMinY(area),CGRectGetHeight(area),
+                              (unsigned)count,&strip)) return NO;
+    // The decoration sits behind native content. Its own layer is above the blur
+    // subview, so the sequence's narrower clipping rect never cuts off a pill.
+    CALayer *host=card.layer;
+    if (parts.actionCapsules.count!=count) {
+        LAClearNativeActionCapsules(parts);
+        NSMutableArray<CALayer *> *pills=[NSMutableArray arrayWithCapacity:count];
+        for (NSUInteger i=0;i<count;i++) [pills addObject:[CALayer layer]];
         parts.actionCapsules=pills;
     }
     UIColor *fill=LAButtonCapsuleFill(dark);
-    for (NSUInteger i=0;i<frames.count;i++) {
+    for (NSUInteger i=0;i<count;i++) {
         CALayer *pill=parts.actionCapsules[i];
-        CGRect geometry=frames[i].CGRectValue;
+        CGRect geometry=CGRectMake(CGRectGetMidX(body)-strip.width/2,LAActionStripY(strip,(unsigned)i),
+                                   strip.width,strip.height);
         if (!CGRectEqualToRect(pill.frame,geometry)) pill.frame=geometry;
-        CGFloat radius=LAButtonHeight/2;
-        if (pill.cornerRadius!=radius) pill.cornerRadius=radius;
+        if (pill.cornerRadius!=strip.height/2) pill.cornerRadius=strip.height/2;
         if (!pill.backgroundColor || !CGColorEqualToColor(pill.backgroundColor,fill.CGColor)) pill.backgroundColor=fill.CGColor;
-        if (pill.superlayer!=host) [host insertSublayer:pill atIndex:0];
+        if (pill.superlayer!=host) [host insertSublayer:pill above:parts.glass.layer];
     }
     return YES;
 }
@@ -1301,9 +1143,6 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
         parts.decorationAnchor=anchor;
     }
     [parts.fill applyToView:parts.glass dark:dark transparency:config.glassTransparency];
-    if (map && config.capsuleButtons && parts.standardCapsuleFrames.count &&
-        CGRectEqualToRect(parts.standardCapsuleBase,glassFrame) && LAHasAppliedCapsuleLayout(alert,parts))
-        glassFrame=parts.standardCapsuleCard;
     if (!CGRectEqualToRect(parts.decoration.frame,glassFrame)) parts.decoration.frame=glassFrame;
     BOOL attached=parts.decoration.superview==parent && parts.decoration.window==backdrop.window;
     if (attached && !backdrop.hidden) backdrop.hidden=YES;
@@ -1311,8 +1150,8 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
     if (attached && map) {
         BOOL capsules=LAUpdateNativeActionCapsules(alert,parts,config.capsuleButtons,dark);
         if (layoutReason && config.capsuleButtons) {
-            if (!capsules) *layoutReason="location-action-capsules-unmatched";
-            if (capsules) *layoutReason="location-action-capsules-standard";
+            if (!capsules) *layoutReason="location-action-area-pending";
+            if (capsules) *layoutReason="location-action-capsules-fixed";
         }
     }
     CGRect body=parts.decoration.bounds;

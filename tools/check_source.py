@@ -285,9 +285,13 @@ def check_custom_appearance() -> None:
     buttons = src.split("- (void)rebuildContent {", 1)[1].split("- (void)mountInputs:", 1)[0]
     assert "LASystemActionOrder(actions,labels,root," in buttons and "LASystemActionTextColor(" in buttons
     assert buttons.count("button.backgroundColor=") == 1 and "colorWithRed:" not in buttons
-    assert "LAButtonStackRowY(y,(unsigned)i)" in src and "LAButtonStackWidth(w)" in src
-    assert "CGRectMake(LAButtonSideInset,row,buttonWidth,LAButtonHeight)" in src
-    assert "[self.buttons[0] sizeThatFits:" not in src
+    layout = src.split('NSUInteger count=self.buttons.count;', 1)[1].split('CGFloat h=MIN(y,', 1)[0]
+    assert 'LAButtonStackWidth(w)' in src
+    assert 'BOOL horizontal=count==2 && !self.actionSheet && available>0;' in layout
+    assert 'if (a+b>available) horizontal=NO;' in layout and layout.count('sizeThatFits:') == 2
+    assert 'leading+LAButtonSpacing' in layout and 'if (rtl) x=w-x-width;' in layout
+    assert 'else row+=i*(LAButtonHeight+LAButtonSpacing);' in layout
+    assert 'CGRectMake(x,row,width,LAButtonHeight)' in layout and 'horizontal ? 0 :' in layout
     assert "[alert dismissViewControllerAnimated:YES completion:^{ if (handler) handler(action); }]" in src
     common = src.split("static const char *LACommonBlockReason(", 1)[1].split("static const char *LAOverlayBlockReason(", 1)[0]
     assert 'if (!config.enabled) return "disabled";' in common and "LARequiresStockUI(alert)" in common
@@ -359,7 +363,7 @@ def check_native_routes() -> None:
     assert 'initWithFrame:glassFrame' in native
     assert '[map isDescendantOfView:next.backdrop]' in native
     assert '[next.backdrop isDescendantOfView:map]' in native
-    mount = native.split('static UIView *LALocationGlassMount(', 1)[1].split('static void LAWriteNativeRowFrame(', 1)[0]
+    mount = native.split('static UIView *LALocationGlassMount(', 1)[1].split('static void LAClearNativeActionCapsules(', 1)[0]
     assert 'for (UIView *native in @[parts.header,parts.actions,map])' in mount
     assert 'CGFloat center=CGRectGetMidX(card);' in mount and 'LALocationGlassWidth(center,' in mount
     assert 'CGRectInset(card,-(width-CGRectGetWidth(card))/2,0)' in mount
@@ -370,17 +374,16 @@ def check_native_routes() -> None:
     assert 'if (attached && wideGlass) state.locationUsesWideGlass=YES;' in native
     assert 'LALocationFrame' not in src and 'LAScaleLocationGroup' not in src
     capsules = native.split('static void LAClearNativeActionCapsules(', 1)[1].split('static void LAPlayNativeLocationEntrance(', 1)[0]
-    assert 'LAActionLabelsInSequence(sequence)' in capsules and '[ordered containsObject:label]' in capsules
-    assert '[used containsObject:row]' in capsules and 'LARestoreCapsuleRows(parts)' in capsules
-    assert 'LAButtonStackWidth(CGRectGetWidth(base))' in capsules and 'LAButtonStackRowY(first,(unsigned)i)' in capsules
-    assert 'LALocationCardHeight(' in capsules and 'parts.glass.contentView.layer' in capsules
-    assert 'MIN(LAButtonHeight,' not in capsules and 'sequence.layer insertSublayer' not in capsules
-    assert 'location-action-capsules-standard' in native
-    assert 'insertSublayer:pill atIndex:0' in capsules and '[pill removeFromSuperlayer]' in capsules
+    assert 'LAResolveActionStrip(CGRectGetWidth(body)' in capsules and 'LAActionStripY(strip,' in capsules
+    assert '[sequence convertRect:sequence.bounds toView:card]' in capsules
+    assert 'CALayer *host=card.layer' in capsules and 'insertSublayer:pill above:parts.glass.layer' in capsules
+    assert 'LAPlanNativeCapsuleRows' not in src and 'LACapsuleRowEdit' not in src
+    assert not re.search(r'LAActionLabelsInSequence|UILabel|title|sizeThatFits|\.transform\s*=', capsules)
+    assert 'location-action-capsules-fixed' in native and '[pill removeFromSuperlayer]' in capsules
     assert 'LAButtonCapsuleFill(dark)' in capsules and 'button.backgroundColor=LAButtonCapsuleFill(dark)' in src
     assert not re.search(r'UIVisualEffectView|setTitleColor|addTarget|sendActions', capsules)
     assert 'LAUpdateNativeActionCapsules(alert,parts,config.capsuleButtons,dark)' in native
-    assert 'location-action-capsules-unmatched' in native
+    assert 'location-action-area-pending' in native
     native_entry = native.split('static void LAPlayNativeLocationEntrance(', 1)[1].split('static void LARestoreNativeParts(', 1)[0]
     assert 'state.entryStarted || state.entryClosed' in native_entry
     assert 'carrier==window' in native_entry and 'isDescendantOfView:carrier' in native_entry
@@ -404,7 +407,7 @@ def check_native_routes() -> None:
     assert "return nil;" in excluded and "root.hidden=YES" not in excluded
     apply = native.split('static BOOL LAApplyNativeParts(', 1)[1]
     assert apply.index("map.window!=next.group.window") < apply.index("[map convertRect:")
-    assert capsules.index('map.window!=window') < capsules.index('[map convertRect:')
+    assert capsules.index('sequence.window!=card.window') < capsules.index('[sequence convertRect:')
     assert "if (attached && map && !parts.mapRounded)" in native
     assert "map.layer.cornerRadius=parts.originalMapRadius;" in native
     assert "[map removeFromSuperview]" not in src

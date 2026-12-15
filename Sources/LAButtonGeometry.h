@@ -10,13 +10,20 @@ static const double LAButtonSideInset = 14.0;
 static inline double LAButtonStackWidth(double cardWidth) {
     return cardWidth-2*LAButtonSideInset;
 }
-static inline double LAButtonStackRowY(double first, unsigned row) {
-    return first+row*(LAButtonHeight+LAButtonSpacing);
+// Native location controls form equal slots. A 44pt pitch cannot accommodate
+// a 50pt fill; use the same 10pt gap without crossing a neighboring target.
+typedef struct { double width, height, pitch, first; } LAActionStrip;
+static inline int LAResolveActionStrip(double cardWidth, double top, double extent,
+                                        unsigned count, LAActionStrip *out) {
+    if (!out || count<2 || count>8 || !isfinite(cardWidth) || !isfinite(top) ||
+        !isfinite(extent) || cardWidth<=2*LAButtonSideInset || extent<=0) return 0;
+    double pitch=extent/count;
+    if (pitch<=LAButtonSpacing) return 0;
+    double height=fmin(LAButtonHeight,pitch-LAButtonSpacing);
+    *out=(LAActionStrip){LAButtonStackWidth(cardWidth),height,pitch,top+(pitch-height)/2};
+    return 1;
 }
-static inline double LAButtonStackBottom(double first, unsigned count) {
-    return count ? LAButtonStackRowY(first,count-1)+LAButtonHeight+LAButtonSideInset : first;
-}
-static inline double LALocationCardHeight(double original, double mapBottom, unsigned count) {
-    return fmax(original,LAButtonStackBottom(mapBottom+LAButtonSpacing,count));
+static inline double LAActionStripY(LAActionStrip strip, unsigned index) {
+    return strip.first+index*strip.pitch;
 }
 #endif

@@ -18,20 +18,25 @@ int main(void) {
     assert(near(LALocationGlassWidth(215,340,0,430,1,328),340));
     assert(near(LALocationGlassWidth(NAN,270,0,430,1,328),270));
     assert(near(LALocationGlassWidth(215,270,0,430,0,328),270));
-    // 270 pt stock UI, three 44 pt rows. Card grows only below the map.
-    double mapBottom=274, original=mapBottom+3*44;
-    double height=LALocationCardHeight(original,mapBottom,3);
-    assert(near(LAButtonStackWidth(width),300) && near(LAButtonHeight,50));
-    assert(near(LAButtonSideInset,14) && near(LAButtonSpacing,10));
-    assert(near(height,468) && near(height-original,62));
-    for (unsigned row=0;row<3;row++) {
-        double y=LAButtonStackRowY(mapBottom+LAButtonSpacing,row);
-        assert(near(y,284+60*row));
-        assert(y+LAButtonHeight<=height-14);
+    LAActionStrip strip;
+    // The capture has three 44pt rows, and no modification of their native centers.
+    assert(LAResolveActionStrip(width,260,132,3,&strip));
+    assert(near(strip.width,300) && near(strip.height,34));
+    assert(near((width-strip.width)/2,14));
+    for (unsigned i=0;i<3;i++) {
+        double y=LAActionStripY(strip,i);
+        assert(near(y+strip.height/2,282+44*i));
+        assert(y>=260 && y+strip.height<=392);
+        if (i) assert(near(y-LAActionStripY(strip,i-1)-strip.height,10));
     }
-    assert(near(LALocationCardHeight(height,mapBottom,3),height));
-    assert(near(LALocationCardHeight(500,mapBottom,3),500));
-    assert(near(LAButtonStackWidth(288),260));
-    puts("LOCATION_GLASS_MATH_OK 300x50 r25 gap10 inset14 delta+62");
+    assert(LAResolveActionStrip(width,260,180,3,&strip) && near(strip.height,50));
+    assert(!LAResolveActionStrip(width,NAN,132,3,&strip));
+    assert(!LAResolveActionStrip(width,260,0,3,&strip));
+    for (unsigned n=2;n<=8;n++) for (unsigned h=36;h<=72;h++) {
+        assert(LAResolveActionStrip(288,10,n*h,n,&strip) && near(strip.width,260));
+        assert(strip.height>0 && strip.height<=50 && strip.pitch-strip.height>=10);
+        assert(near(LAActionStripY(strip,n-1)+strip.height/2,10+(n-.5)*h));
+    }
+    puts("LOCATION_GLASS_MATH_OK fixed 300pt width, 3 native centers, 10pt gap");
     return 0;
 }
