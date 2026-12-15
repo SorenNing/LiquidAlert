@@ -743,9 +743,7 @@ static void LAUpdateNativeCard(UIAlertController *alert, LAConfig config, BOOL p
 @property(nonatomic) BOOL closing;
 @property(nonatomic) BOOL updating;
 @property(nonatomic) BOOL queued;
-@property(nonatomic) BOOL appeared;
-@property(nonatomic,weak) UIView *widthAttemptGroup;
-@property(nonatomic) CGRect widthAttemptSafe;
+@property(nonatomic) BOOL locationWidthLocked;
 @property(nonatomic) unsigned long traceID;
 @property(nonatomic) const char *lastRoute;
 @property(nonatomic) const char *lastReason;
@@ -762,104 +760,71 @@ static id LAReadObject(id object, const char *method) {
     return ((id(*)(id,SEL))objc_msgSend)(object,selector);
 }
 
-// Use one UIKit width owner. Keep all controllers, constraints, and actions
-// in their native hierarchy; only a verified width constant or frame may change.
-@interface LALocationWidthEdit : NSObject
-@property(nonatomic,weak) UIView *owner;
+// Reflow the live UIKit views, never scale their layers or replace a control.
+@interface LALocationFrame : NSObject
+@property(nonatomic,weak) UIView *view;
 @property(nonatomic,weak) UIView *parent;
-@property(nonatomic,weak) NSLayoutConstraint *constraint;
-@property(nonatomic) BOOL byConstraint;
-@property(nonatomic) BOOL byScale;
-@property(nonatomic) CGFloat original;
-@property(nonatomic) CGFloat applied;
-@property(nonatomic) CGAffineTransform appliedTransform;
+@property(nonatomic) CGRect originalFrame;
+@property(nonatomic) CGRect originalInWindow;
+@property(nonatomic) CGRect appliedFrame;
+@property(nonatomic) BOOL changed;
+@end
+@implementation LALocationFrame
+@end
+
+@interface LALocationWidthEdit : NSObject
+@property(nonatomic,copy) NSArray<LALocationFrame *> *frames;
 @property(nonatomic) CGRect target;
+@property(nonatomic) CGRect originalCard;
+@property(nonatomic,weak) UIWindow *window;
 @end
 @implementation LALocationWidthEdit
 @end
 
-static BOOL LAWidthNear(CGFloat a, CGFloat b) {
-    return fabs(a-b)<=1.0;
+static BOOL LAWidthNear(CGFloat a, CGFloat b) { return fabs(a-b)<=1; }
+
+static BOOL LALocationRectUsable(CGRect r) {
+    return !CGRectIsEmpty(r) && !CGRectIsInfinite(r) && isfinite(r.origin.x) &&
+        isfinite(r.origin.y) && isfinite(r.size.width) && isfinite(r.size.height);
 }
 
-static void LARestoreLocationWidth(LALocationWidthEdit *edit) {
-    UIView *owner=edit.owner;
-    if (!owner) return;
-    if (edit.byScale) {
-        if (CGAffineTransformEqualToTransform(owner.transform,edit.appliedTransform)) owner.transform=CGAffineTransformIdentity;
-        return;
-    }
-    if (edit.byConstraint) {
-        NSLayoutConstraint *constraint=edit.constraint;
-        if (constraint.constant==edit.applied) constraint.constant=edit.original;
-    } else if (owner.superview==edit.parent && CGAffineTransformIsIdentity(owner.transform) &&
-               LAWidthNear(CGRectGetWidth(owner.frame),edit.applied)) {
-        CGRect frame=owner.frame;
-        frame.origin.x+=(frame.size.width-edit.original)/2;
-        frame.size.width=edit.original;
-        owner.frame=frame;
-    }
-    [owner.superview setNeedsLayout];
-    [owner setNeedsLayout];
+static CGRect LACardRectInWindow(UIView *view, UIWindow *window) {
+    return window && view.window==window ? [view convertRect:view.bounds toView:window] : CGRectNull;
 }
 
 static BOOL LAWidthFitsAncestors(UIView *view, UIWindow *window, CGRect target) {
     for (UIView *ancestor=view.superview; ancestor && ancestor!=window; ancestor=ancestor.superview) {
-        CGRect rect=[ancestor convertRect:ancestor.bounds toView:window];
+        CGRect rect=LACardRectInWindow(ancestor,window);
         if (!(CGRectGetMinX(rect)<=CGRectGetMinX(target)+1 && CGRectGetMaxX(rect)>=CGRectGetMaxX(target)-1)) return NO;
     }
     return YES;
 }
 
-static LALocationWidthEdit *LAFindLocationWidthOwner(UIView *group, UIWindow *window, CGRect card, CGRect target) {
-    UIView *owner=nil;
-    UIView *frameOwner=nil;
-    NSLayoutConstraint *width=nil;
-    // A native width owner must be centered on, and currently as wide as, the card.
-    for (UIView *view=group; view && view!=window; view=view.superview) {
-        CGRect rect=[view convertRect:view.bounds toView:window];
-        if (!LAWidthNear(CGRectGetMinX(rect),CGRectGetMinX(card)) ||
-            !LAWidthNear(CGRectGetWidth(rect),CGRectGetWidth(card))) continue;
-        if (view.translatesAutoresizingMaskIntoConstraints && LAWidthFitsAncestors(view,window,target)) frameOwner=view;
-        NSArray<NSLayoutConstraint *> *constraints=[view.constraints arrayByAddingObjectsFromArray:view.superview.constraints ?: @[]];
-        for (NSLayoutConstraint *c in constraints) {
-            if (c.active && c.firstItem==view && !c.secondItem && c.firstAttribute==NSLayoutAttributeWidth &&
-                c.relation==NSLayoutRelationEqual && LAWidthNear(c.constant,CGRectGetWidth(rect))) {
-                if (width && c!=width) return nil;
-                owner=view;
-                width=c;
-            }
-        }
+static void LARestoreLocationWidth(LALocationWidthEdit *edit) {
+    // Determine ownership before changing any ancestors.
+    NSMutableArray<LALocationFrame *> *owned=[NSMutableArray array];
+    for (LALocationFrame *saved in edit.frames) {
+        UIView *view=saved.view;
+        if (!saved.changed || !view || view.superview!=saved.parent || !CGAffineTransformIsIdentity(view.transform)) continue;
+        CGRect frame=view.frame;
+        if (!LAWidthNear(frame.size.width,saved.appliedFrame.size.width) ||
+            !LAWidthNear(frame.origin.x,saved.appliedFrame.origin.x)) continue;
+        [owned addObject:saved];
     }
-    // For frame-based UIKit layout change only the outermost confirmed card
-    // owner, not each of its children. Verify those children reflow below.
-    if (!owner) owner=frameOwner;
-    if (!owner.superview || !LAWidthFitsAncestors(owner,window,target) || !CGAffineTransformIsIdentity(owner.transform) ||
-        !LAWidthNear(CGRectGetWidth(owner.bounds),CGRectGetWidth(card))) return nil;
-    LALocationWidthEdit *edit=[LALocationWidthEdit new];
-    edit.owner=owner;
-    edit.parent=owner.superview;
-    edit.byConstraint=(width!=nil);
-    edit.constraint=width;
-    edit.original=width ? width.constant : CGRectGetWidth(owner.frame);
-    edit.applied=CGRectGetWidth(target);
-    return edit;
+    for (LALocationFrame *saved in owned) {
+        UIView *view=saved.view;
+        CGRect frame=view.frame;
+        frame.origin.x=saved.originalFrame.origin.x;
+        frame.size.width=saved.originalFrame.size.width;
+        view.frame=frame;
+    }
 }
 
-static void LAApplyLocationWidthEdit(LALocationWidthEdit *edit) {
-    UIView *owner=edit.owner;
-    if (edit.byConstraint) {
-        edit.constraint.constant=edit.applied;
-    } else {
-        CGRect frame=owner.frame;
-        frame.origin.x+=(frame.size.width-edit.applied)/2;
-        frame.size.width=edit.applied;
-        owner.frame=frame;
-    }
-    [owner.superview setNeedsLayout];
-    [owner setNeedsLayout];
-    [owner.window layoutIfNeeded];
-    [owner layoutIfNeeded];
+static BOOL LAFrameReflowCanEdit(UIView *view, UIWindow *window, CGRect rect) {
+    // No transforms, scrolling-window conversion, or view reparenting.
+    return view.superview && view.window==window && LALocationRectUsable(rect) &&
+        CGAffineTransformIsIdentity(view.transform) && CATransform3DIsIdentity(view.layer.transform) &&
+        LAWidthNear(CGRectGetWidth(rect),CGRectGetWidth(view.frame));
 }
 
 // Keep UIKit's headers and actions in their original hierarchy.
@@ -975,89 +940,123 @@ static BOOL LASameNativeParts(LANativeParts *a, LANativeParts *b) {
         a.actions==b.actions && a.backdrop==b.backdrop;
 }
 
-static CGRect LACardRectInWindow(UIView *view, UIWindow *window) {
-    return view.window==window ? [view convertRect:view.bounds toView:window] : CGRectNull;
+static BOOL LAAddLocationFrame(NSMutableArray<LALocationFrame *> *frames, UIView *view, UIWindow *window) {
+    for (LALocationFrame *saved in frames) if (saved.view==view) return YES;
+    CGRect rect=LACardRectInWindow(view,window);
+    if (!LAFrameReflowCanEdit(view,window,rect)) return NO;
+    if (frames.count>=144) return NO;
+    LALocationFrame *saved=[LALocationFrame new];
+    saved.view=view;
+    saved.parent=view.superview;
+    saved.originalFrame=view.frame;
+    saved.originalInWindow=rect;
+    [frames addObject:saved];
+    return YES;
 }
 
-static BOOL LALocationWidthMatches(LANativeParts *parts, UIView *map, UIWindow *window, CGRect target) {
-    UIView *group=parts.group, *header=parts.header, *actions=parts.actions;
-    if (!group || !header || !actions || !map || !window || ![map isDescendantOfView:group]) return NO;
-    CGRect card=LACardRectInWindow(parts.backdrop,window);
-    if (CGRectIsEmpty(card) || !LAWidthNear(CGRectGetMinX(card),CGRectGetMinX(target)) ||
-        !LAWidthNear(CGRectGetWidth(card),CGRectGetWidth(target))) return NO;
-    CGRect mapRect=LACardRectInWindow(map,window), actionRect=LACardRectInWindow(actions,window);
-    if (CGRectIsEmpty(mapRect) || CGRectIsEmpty(actionRect) || CGRectGetMaxY(mapRect)>CGRectGetMinY(actionRect)+2) return NO;
-    for (UIView *view in @[group,header,actions,map]) {
+// Include the native paths to each region, then the wide rows/labels within
+// those regions. Do not traverse inside the remote map or the native backdrop.
+static BOOL LACollectLocationRows(NSMutableArray<LALocationFrame *> *frames, UIView *root,
+                                  UIView *map, UIWindow *window, CGRect card) {
+    NSMutableArray<UIView *> *queue=[NSMutableArray arrayWithObject:root];
+    for (NSUInteger i=0;i<queue.count;i++) {
+        UIView *view=queue[i];
+        if (view==map || view.hidden || view.alpha<=0.01) continue;
         CGRect rect=LACardRectInWindow(view,window);
-        if (!(CGRectGetWidth(rect)>=CGRectGetWidth(card)-20 &&
-              fabs(CGRectGetMidX(rect)-CGRectGetMidX(card))<=10 && LAWidthFitsAncestors(view,window,rect))) return NO;
+        CGFloat left=CGRectGetMinX(rect)-CGRectGetMinX(card), right=CGRectGetMaxX(card)-CGRectGetMaxX(rect);
+        if (view!=root && LALocationRectUsable(rect) && left>=-2 && right>=-2 &&
+            left<=52 && right<=52 && fabs(left-right)<=24) {
+            if (!LAAddLocationFrame(frames,view,window)) return NO;
+        }
+        if ([view isKindOfClass:UILabel.class] || [view isKindOfClass:UIControl.class] ||
+            [view isKindOfClass:UIVisualEffectView.class]) continue;
+        NSArray<UIView *> *subviews=view.subviews;
+        if (queue.count+subviews.count>144) return NO;
+        [queue addObjectsFromArray:subviews];
     }
     return YES;
 }
 
-static LALocationWidthEdit *LAScaleLocationGroup(UIView *group, UIWindow *window, CGRect card, CGRect target) {
-    // If UIKit won't reflow, stretch the whole original action group (or its
-    // matching card carrier). UIKit still converts touches through the transform.
-    UIView *owner=nil;
-    for (UIView *view=group; view && view!=window; view=view.superview) {
-        CGRect rect=LACardRectInWindow(view,window);
-        if (!LAWidthNear(CGRectGetMinX(rect),CGRectGetMinX(card)) ||
-            !LAWidthNear(CGRectGetWidth(rect),CGRectGetWidth(card)) ||
-            !LAWidthNear(CGRectGetWidth(view.bounds),CGRectGetWidth(card)) ||
-            !CGAffineTransformIsIdentity(view.transform) || !CATransform3DIsIdentity(view.layer.transform) ||
-            !CGPointEqualToPoint(view.layer.anchorPoint,CGPointMake(0.5,0.5)) ||
-            !LAWidthFitsAncestors(view,window,target)) continue;
-        owner=view;
+static BOOL LAApplyLocationFrames(LALocationWidthEdit *edit) {
+    UIWindow *window=edit.window;
+    if (!window) return NO;
+    // Validate all frames before changing any. UIKit still owns vertical
+    // layout and may supply a fresh y/height on each layout pass.
+    for (LALocationFrame *saved in edit.frames) {
+        UIView *view=saved.view;
+        if (view.superview!=saved.parent || !LAFrameReflowCanEdit(view,window,LACardRectInWindow(view,window))) return NO;
     }
-    CGFloat scale=CGRectGetWidth(target)/CGRectGetWidth(card);
-    if (!owner || !(scale>1.0 && scale<=1.5)) return nil;
-    LALocationWidthEdit *edit=[LALocationWidthEdit new];
-    edit.owner=owner;
-    edit.parent=owner.superview;
-    edit.byScale=YES;
-    edit.target=target;
-    edit.appliedTransform=CGAffineTransformMakeScale(scale,1.0);
-    owner.transform=edit.appliedTransform;
-    return edit;
+    CGFloat delta=edit.target.size.width-edit.originalCard.size.width;
+    CGFloat shift=CGRectGetMinX(edit.target)-CGRectGetMinX(edit.originalCard);
+    for (LALocationFrame *saved in edit.frames) {
+        UIView *view=saved.view;
+        CGRect frame=view.frame;
+        CGFloat x=CGRectGetMinX(saved.originalInWindow)+shift;
+        frame.origin.x=[view.superview convertPoint:CGPointMake(x,CGRectGetMidY(saved.originalInWindow)) fromView:window].x;
+        frame.size.width=saved.originalFrame.size.width+delta;
+        if (!CGRectEqualToRect(frame,view.frame)) view.frame=frame;
+        saved.appliedFrame=frame;
+        saved.changed=YES;
+    }
+    return YES;
 }
 
-static LANativeParts *LATryLocationWidth(UIView *root, LANativeParts *baseline, UIView *map,
-                                        LALocationWidthEdit *__strong *applied) {
+static BOOL LALocationWidthMatches(LANativeParts *parts, UIView *map, UIWindow *window, CGRect target) {
+    CGRect card=LACardRectInWindow(parts.backdrop,window);
+    if (!LALocationRectUsable(card) || !LAWidthNear(CGRectGetMinX(card),CGRectGetMinX(target)) ||
+        !LAWidthNear(CGRectGetWidth(card),CGRectGetWidth(target))) return NO;
+    UIView *group=parts.group, *header=parts.header, *actions=parts.actions;
+    if (!group || !header || !actions || !map || ![map isDescendantOfView:group]) return NO;
+    for (UIView *view in @[group,header,actions,map]) {
+        CGRect rect=LACardRectInWindow(view,window);
+        if (!(LALocationRectUsable(rect) && CGRectGetWidth(rect)>=CGRectGetWidth(card)-38 &&
+              fabs(CGRectGetMidX(rect)-CGRectGetMidX(card))<=19 && LAWidthFitsAncestors(view,window,rect))) return NO;
+    }
+    CGRect mapRect=LACardRectInWindow(map,window), actionRect=LACardRectInWindow(actions,window);
+    return CGRectGetMaxY(mapRect)<=CGRectGetMinY(actionRect)+2;
+}
+
+static LALocationWidthEdit *LAPlanLocationReflow(UIView *root, LANativeParts *parts, UIView *map) {
     UIWindow *window=root.window;
     CGRect safe=UIEdgeInsetsInsetRect(window.bounds,window.safeAreaInsets);
-    CGRect card=LACardRectInWindow(baseline.backdrop,window);
+    CGRect card=LACardRectInWindow(parts.backdrop,window);
     CGFloat width=MIN(LACardWidth,CGRectGetWidth(safe)-32);
-    if (!window || CGRectIsEmpty(safe) || CGRectIsEmpty(card) || !(width>CGRectGetWidth(card)+1)) return nil;
+    if (!LALocationRectUsable(card) || !LALocationRectUsable(safe) || !(width>CGRectGetWidth(card)+1)) return nil;
     CGRect target=card;
-    target.origin.x=CGRectGetMidX(card)-width/2;
+    target.origin.x=CGRectGetMidX(safe)-width/2;
     target.size.width=width;
-    if (CGRectGetMinX(target)<CGRectGetMinX(safe)+15 || CGRectGetMaxX(target)>CGRectGetMaxX(safe)-15) return nil;
-    LALocationWidthEdit *edit=LAFindLocationWidthOwner(baseline.group,window,card,target);
-    if (edit) {
-        edit.target=target;
-        LAApplyLocationWidthEdit(edit);
-        LANativeParts *layout=LAResolveNativeParts(root,YES,NULL,NULL);
-        if (LASameNativeParts(baseline,layout) && LALocationWidthMatches(layout,map,window,target)) {
-            *applied=edit;
-            return layout;
-        }
-        LARestoreLocationWidth(edit);
-        [window layoutIfNeeded];
-        [baseline.group layoutIfNeeded];
+    if (fabs(CGRectGetMidX(card)-CGRectGetMidX(target))>10) return nil;
+    NSMutableArray<LALocationFrame *> *frames=[NSMutableArray array];
+    UIView *group=parts.group;
+    UIView *header=parts.header, *actions=parts.actions, *backdrop=parts.backdrop;
+    if (!group || !header || !actions || !backdrop || !map) return nil;
+    for (UIView *view=group;;view=view.superview) {
+        if (!view || view==root || view==window || ![view isDescendantOfView:root] ||
+            !LAAddLocationFrame(frames,view,window)) return nil;
+        if (LAWidthFitsAncestors(view,window,target)) break;
+        // Include only a card-sized carrier, never the controller root or window.
+        CGRect carrier=LACardRectInWindow(view.superview,window);
+        if (!LAWidthNear(CGRectGetMinX(carrier),CGRectGetMinX(card)) ||
+            !LAWidthNear(CGRectGetWidth(carrier),CGRectGetWidth(card))) return nil;
     }
-    LANativeParts *restored=LAResolveNativeParts(root,YES,NULL,NULL);
-    if (!LASameNativeParts(baseline,restored) ||
-        !LAWidthNear(CGRectGetWidth(LACardRectInWindow(restored.backdrop,window)),CGRectGetWidth(card))) return nil;
-    edit=LAScaleLocationGroup(restored.group,window,card,target);
-    if (edit) {
-        LANativeParts *layout=LAResolveNativeParts(root,YES,NULL,NULL);
-        if (LASameNativeParts(baseline,layout) && LALocationWidthMatches(layout,map,window,target)) {
-            *applied=edit;
-            return layout;
+    for (UIView *region in @[header,actions,backdrop,map]) {
+        for (UIView *view=region; view!=group; view=view.superview) {
+            if (!view || ![view isDescendantOfView:group] || !LAAddLocationFrame(frames,view,window)) return nil;
         }
-        LARestoreLocationWidth(edit);
     }
-    return nil;
+    if (!LACollectLocationRows(frames,header,map,window,card) || !LACollectLocationRows(frames,actions,map,window,card)) return nil;
+    [frames sortUsingComparator:^NSComparisonResult(LALocationFrame *a,LALocationFrame *b) {
+        NSUInteger ad=0,bd=0;
+        for (UIView *v=a.view; v && v!=window; v=v.superview) ad++;
+        for (UIView *v=b.view; v && v!=window; v=v.superview) bd++;
+        return ad<bd ? NSOrderedAscending : (ad>bd ? NSOrderedDescending : NSOrderedSame);
+    }];
+    LALocationWidthEdit *edit=[LALocationWidthEdit new];
+    edit.frames=frames;
+    edit.target=target;
+    edit.originalCard=card;
+    edit.window=window;
+    return edit;
 }
 
 static void LARestoreNativeParts(UIAlertController *alert) {
@@ -1116,41 +1115,35 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
         UIWindow *window=root.window;
         CGRect safe=UIEdgeInsetsInsetRect(window.bounds,window.safeAreaInsets);
         LAPresentation *state=objc_getAssociatedObject(alert,&kPresentation);
-        if (layoutReason) *layoutReason="location-width-native";
         LALocationWidthEdit *widthEdit=parts.widthEdit;
-        if (widthEdit && (!(LAWidthNear(CGRectGetWidth(widthEdit.target),MIN(LACardWidth,CGRectGetWidth(safe)-32))) ||
-                          !LALocationWidthMatches(next,map,window,widthEdit.target))) {
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-            LARestoreLocationWidth(widthEdit);
-            parts.widthEdit=nil;
-            [window layoutIfNeeded];
-            [next.group layoutIfNeeded];
-            [CATransaction commit];
-            LANativeParts *restored=LAResolveNativeParts(root,YES,failure,backdropClass);
-            if (!LASameNativeParts(next,restored)) return NO;
-            restored.mapViewport=map;
-            next=restored;
-            widthEdit=nil;
+        if (layoutReason) *layoutReason="location-width-native";
+        // Choose once while UIKit is laying out the presentation. Never switch
+        // a visible small card to the large layout from viewDidAppear or a refresh.
+        if (!state.locationWidthLocked) {
+            state.locationWidthLocked=YES;
+            widthEdit=LAPlanLocationReflow(root,next,map);
         }
-        if (!widthEdit && state.appeared && !alert.transitionCoordinator &&
-            (state.widthAttemptGroup!=next.group || !CGRectEqualToRect(state.widthAttemptSafe,safe))) {
-            state.widthAttemptGroup=next.group;
-            state.widthAttemptSafe=safe;
+        if (widthEdit) {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
-            LANativeParts *layout=LATryLocationWidth(root,next,map,&widthEdit);
-            [CATransaction commit];
-            if (!layout) {
+            BOOL safeWidth=widthEdit.window==window &&
+                LAWidthNear(CGRectGetMidX(safe),CGRectGetMidX(widthEdit.target)) &&
+                LAWidthNear(MIN(LACardWidth,CGRectGetWidth(safe)-32),CGRectGetWidth(widthEdit.target));
+            BOOL edited=safeWidth && LAApplyLocationFrames(widthEdit);
+            LANativeParts *layout=edited ? LAResolveNativeParts(root,YES,NULL,NULL) : nil;
+            if (!LASameNativeParts(next,layout) || !LALocationWidthMatches(layout,map,window,widthEdit.target)) {
+                LARestoreLocationWidth(widthEdit);
+                widthEdit=nil;
                 layout=LAResolveNativeParts(root,YES,failure,backdropClass);
-                if (!LASameNativeParts(next,layout)) return NO;
             }
+            [CATransaction commit];
+            if (parts) parts.widthEdit=widthEdit;
+            if (!LASameNativeParts(next,layout)) return NO;
             layout.mapViewport=map;
             next=layout;
         }
-        if (widthEdit && layoutReason) *layoutReason=widthEdit.byScale ? "location-width-scaled" : "location-width-reflow";
-        if (parts) parts.widthEdit=widthEdit;
-        else next.widthEdit=widthEdit;
+        if (widthEdit && layoutReason) *layoutReason="location-width-reflow";
+        if (!parts) next.widthEdit=widthEdit;
     }
     UIView *backdrop=next.backdrop;
     UIView *parent=backdrop.superview;
@@ -1543,9 +1536,14 @@ static void LADidLoad(UIAlertController *alert, SEL sel) {
 }
 
 static void LAWillAppear(UIAlertController *alert, SEL sel, BOOL animated) {
+    BOOL main=NSThread.isMainThread;
+    LAPresentation *state=main ? LAEnsurePresentation(alert) : nil;
+    if (state && LAIsLocationPrompt(alert)) {
+        state.active=YES;
+        state.closing=NO;
+    }
     ((void(*)(id,SEL,BOOL))gWillAppear)(alert,sel,animated);
-    if (!NSThread.isMainThread) return;
-    LAPresentation *state=LAEnsurePresentation(alert);
+    if (!state) return;
     state.active=YES;
     state.closing=NO;
     LAPane *pane=objc_getAssociatedObject(alert,&kPane);
@@ -1558,20 +1556,9 @@ static void LADidAppear(UIAlertController *alert, SEL sel, BOOL animated) {
     ((void(*)(id,SEL,BOOL))gDidAppear)(alert,sel,animated);
     if (!NSThread.isMainThread) return;
     LAPresentation *state=LAEnsurePresentation(alert);
-    if (!state.closing && alert.viewIfLoaded.window) {
-        state.active=YES;
-        state.appeared=YES;
-    }
+    state.locationWidthLocked=YES;
+    if (!state.closing && alert.viewIfLoaded.window) state.active=YES;
     LAPane *pane=LAApplyPresentation(alert,animated,YES);
-    // UIKit may retain its transition coordinator through viewDidAppear.
-    // Retry on transition completion if we were already given a window.
-    id<UIViewControllerTransitionCoordinator> transition=alert.transitionCoordinator;
-    if (gDesktop && state.appeared && LAIsLocationPrompt(alert)) {
-        BOOL queued=transition && [transition animateAlongsideTransition:nil completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
-            LAQueueRefresh(alert);
-        }];
-        if (!queued) LAQueueRefresh(alert);
-    }
     UITextField *first=alert.textFields.firstObject;
     if (pane.window && first && !first.isFirstResponder && [first isDescendantOfView:pane]) [first becomeFirstResponder];
 }

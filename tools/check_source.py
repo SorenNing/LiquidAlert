@@ -340,16 +340,19 @@ def check_native_routes() -> None:
     assert 'initWithFrame:next.backdropFrame' in native
     assert '[map isDescendantOfView:next.backdrop]' in native
     assert '[next.backdrop isDescendantOfView:map]' in native
-    width = src.split("@interface LALocationWidthEdit", 1)[1].split("// Keep UIKit's headers", 1)[0]
-    assert 'c.firstAttribute==NSLayoutAttributeWidth' in width
-    assert 'constraint.constant==edit.applied' in width
-    assert 'CGAffineTransformEqualToTransform(owner.transform,edit.appliedTransform)' in width
+    width = src.split("@interface LALocationFrame", 1)[1].split("// Keep UIKit's headers", 1)[0]
+    assert 'frame.size.width=saved.originalFrame.size.width;' in width
+    assert 'CGAffineTransformIsIdentity(view.transform)' in width
     assert 'MIN(LACardWidth,CGRectGetWidth(safe)-32)' in native
-    assert 'CGAffineTransformMakeScale(scale,1.0)' in native
-    assert 'LALocationWidthMatches(layout,map,window,target)' in native
+    assert 'LAScaleLocationGroup' not in src and 'location-width-scaled' not in src
+    assert 'CGAffineTransformMakeScale' not in width + native
+    assert 'frame.size.width=saved.originalFrame.size.width+delta;' in native
+    assert 'for (UIView *region in @[header,actions,backdrop,map])' in native
     assert 'LARestoreLocationWidth(parts.widthEdit)' in native
-    assert 'state.appeared && !alert.transitionCoordinator' in native
-    assert 'location-width-reflow' in native and 'location-width-scaled' in native
+    assert 'if (!state.locationWidthLocked)' in native and 'location-width-reflow' in native
+    did_appear = src.split('static void LADidAppear(',1)[1].split('static void LADidLayout(',1)[0]
+    assert did_appear.index('state.locationWidthLocked=YES;') < did_appear.index('LAApplyPresentation(')
+    assert 'animateAlongsideTransition' not in did_appear
     assert 'LATraceRoute(state,alert,config,"native-glass",layoutReason,backdropClass)' in excluded
     assert 'backdrop=%{public}s' in src
     assert "return nil;" in excluded and "root.hidden=YES" not in excluded
