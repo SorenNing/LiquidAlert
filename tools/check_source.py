@@ -367,13 +367,14 @@ def check_native_routes() -> None:
     assert 'for (UIView *native in @[parts.header,parts.actions,map])' in mount
     assert 'CGFloat center=CGRectGetMidX(card);' in mount and 'LALocationGlassWidth(center,' in mount
     assert 'CGRectInset(card,-(width-CGRectGetWidth(card))/2,0)' in mount
-    assert 'LALocationGlassFits(parent,window,target)' in mount and 'branch!=root' in mount
+    assert 'LALocationGlassFits(parent,window,target,parts)' in mount and 'branch!=root' in mount
+    assert 'LAOriginalMapRect(map,window,parts)' in mount and '[parts.mapClips containsObject:view]' in native
     assert 'view.layer.masksToBounds' in native and 'view.layer.mask' in native
     assert 'location-glass-centered' in native and 'location-width-clipped' in native
     assert '(!state.locationWidthLocked || state.locationUsesWideGlass)' in native
     assert 'if (attached && wideGlass) state.locationUsesWideGlass=YES;' in native
     assert 'LALocationFrame' not in src and 'LAScaleLocationGroup' not in src
-    capsules = native.split('static void LAClearNativeActionCapsules(', 1)[1].split('static void LAPlayNativeLocationEntrance(', 1)[0]
+    capsules = native.split('static void LAClearNativeActionCapsules(', 1)[1].split('static void LASetMapSpan(', 1)[0]
     height = native.split('static BOOL LAExtendLocationBottom(',1)[1].split('static void LAClearNativeActionCapsules(',1)[0]
     assert 'LAResolveActionStrip(CGRectGetWidth(body)' in height and 'LAActionStripY(strip,' in capsules
     assert 'body.size.height=LAActionStripHeight(' in height and '*glassFrame=body;' in height
@@ -409,7 +410,23 @@ def check_native_routes() -> None:
     assert 'carrier==window' in native_entry and 'isDescendantOfView:carrier' in native_entry
     assert 'LAPlayAlertEntrance(parts.entryLayer,YES)' in native_entry
     assert not re.search(r'\.(bounds|center|transform|frame)\s*=(?!=)', mount)
-    assert not re.search(r'(map|group|header|actions|backdrop)\.(bounds|center|transform|frame)\s*=(?!=)', native)
+    assert not re.search(r'(group|header|actions|backdrop)\.(bounds|center|transform|frame)\s*=(?!=)', native)
+    span = native.split('static void LASetMapSpan(',1)[1].split('static void LAUpdateMapClips(',1)[0]
+    assert re.findall(r'map\.(bounds|center|transform|frame)\s*=(?!=)', native)==['frame']
+    assert 'CGRect frame=map.frame;' in span and 'map.frame=frame;' in span
+    assert 'frame.origin.x=span.x;' in span and 'frame.size.width=span.width;' in span
+    assert 'origin.y' not in span and 'size.height' not in span
+    align = native.split('static BOOL LAAlignLocationMap(',1)[1].split('static void LAPlayNativeLocationEntrance(',1)[0]
+    assert 'parts.actionCapsules.firstObject' in align and '[owner convertRect:pill.frame fromView:card]' in align
+    assert 'LAResolveMapSpan(stock,LAMapHorizontalSpan(goal),&wanted)' in align
+    for edge in ('MinX', 'MaxX'):
+        assert f'CGRectGet{edge}(after)-CGRectGet{edge}(pill.frame)' in align
+    for edge in ('MinY', 'Height'):
+        assert f'CGRectGet{edge}(after)-CGRectGet{edge}(before)' in align
+    assert 'v.maskView || v.layer.mask' in align and 'CATransform3DIsIdentity(map.layer.transform)' in align
+    assert 'LAUpdateMapClips(parts,nil);' in native and 'LASetMapSpan(map,parts.originalMapSpan);' in native
+    assert native.count('LARestoreLocationMapWidth(parts);')==2
+    assert not re.search(r'addSubview|addTarget|sendActions|addGestureRecognizer|\.transform\s*=', align)
     assert 'CGAffineTransformMakeScale' not in native and '[map removeFromSuperview]' not in native
     cc = shutil.which('cc') or shutil.which('clang')
     if not cc:
@@ -426,7 +443,9 @@ def check_native_routes() -> None:
     assert 'backdrop=%{public}s' in src
     assert "return nil;" in excluded and "root.hidden=YES" not in excluded
     apply = native.split('static BOOL LAApplyNativeParts(', 1)[1]
-    assert apply.index("map.window!=next.group.window") < apply.index("[map convertRect:")
+    assert apply.index("map.window!=next.group.window") < apply.index("LAOriginalMapRect(map,next.group,parts)")
+    assert apply.index('LAUpdateNativeActionCapsules(alert,parts,strip,dark)') < apply.index('LAAlignLocationMap(')
+    assert '!extended || !wideGlass || !LAAlignLocationMap(' in apply
     assert height.index('sequence.window!=window') < height.index('[sequence convertRect:')
     assert "if (attached && map && !parts.mapRounded)" in native
     assert "map.layer.cornerRadius=parts.originalMapRadius;" in native

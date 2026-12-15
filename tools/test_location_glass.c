@@ -25,6 +25,29 @@ int main(void) {
     assert(near((width-strip.width)/2,14) && near(strip.first,270));
     assert(near(strip.bottom,454) && near(LAActionStripHeight(392,strip)-392,62));
     assert(near(LAActionStripHeight(454,strip),454) && near(LAActionStripHeight(480,strip),480));
+    // Native map spans [29,299] in card coordinates; buttons span [14,314].
+    LAMapSpan native={29,270}, pill={14,strip.width}, result={0,0};
+    assert(LAResolveMapSpan(native,pill,&result));
+    assert(near(result.width,300) && near(native.x-result.x,15));
+    assert(near(result.x+result.width-native.x-native.width,15));
+    assert(near(result.x,14) && near(width-result.width-result.x,14));
+    assert(!LAMapSpanEqual(result,native));
+    for (int pass=0;pass<32;pass++) {
+        assert(LAResolveMapSpan(result,pill,&result) && LAMapSpanEqual(result,pill));
+    }
+    // Walk all supported glass widths and converted parent origins, including negative X.
+    for (int card=288;card<=328;card++) for (int shift=-100;shift<=100;shift++) {
+        LAMapSpan host={shift+(card-270)/2.0,270};
+        LAMapSpan row={shift+LAButtonSideInset,LAButtonStackWidth(card)};
+        assert(LAResolveMapSpan(host,row,&result));
+        assert(near(result.x-shift,14) && near(shift+card-result.x-result.width,14));
+        assert(near(result.x+result.width/2,host.x+host.width/2));
+    }
+    assert(!LAResolveMapSpan(native,(LAMapSpan){NAN,300},&result));
+    assert(!LAResolveMapSpan(native,(LAMapSpan){29,300},&result));
+    assert(!LAResolveMapSpan(native,(LAMapSpan){-10,348},&result));
+    assert(!LAResolveMapSpan(native,pill,NULL));
+    puts("LOCATION_MAP_SPAN_OK 270 -> 300, +15 each edge, 14 pt inset; 8241 layouts and 32 repeats");
     assert(near(strip.bottom-LAActionStripY(strip,2)-strip.height,14));
     // Final 328 x 454 card on the 430 x 932 display, not the inset safe-area center.
     double x=LACenteredOrigin(0,430,width), y=LACenteredOrigin(0,932,strip.bottom);
