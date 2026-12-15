@@ -746,6 +746,7 @@ static void LAUpdateNativeCard(UIAlertController *alert, LAConfig config, BOOL p
 @property(nonatomic) unsigned long traceID;
 @property(nonatomic) const char *lastRoute;
 @property(nonatomic) const char *lastReason;
+@property(nonatomic) const char *lastBackdropClass;
 @end
 @implementation LAPresentation
 @end
@@ -766,6 +767,7 @@ static id LAReadObject(id object, const char *method) {
 @property(nonatomic,weak) UIView *header;
 @property(nonatomic,weak) UIView *actions;
 @property(nonatomic,weak) UIView *backdrop;
+@property(nonatomic) CGRect backdropFrame;
 @property(nonatomic,strong) UIView *decoration;
 @property(nonatomic,strong) UIVisualEffectView *glass;
 @property(nonatomic,strong) LAGlassPlatterChrome *chrome;
@@ -797,7 +799,8 @@ static UIView *LAFindUniqueView(UIView *root, Class cls) {
     return match;
 }
 
-static LANativeParts *LAResolveNativeParts(UIView *root, const char **failure) {
+static LANativeParts *LAResolveNativeParts(UIView *root, BOOL location, const char **failure,
+                                          const char **backdropClass) {
     if (failure) *failure="location-root-unavailable";
     if (!root.window || root.hidden || root.alpha<=0.01) return nil;
     if (failure) *failure="location-group-unmatched";
@@ -813,24 +816,53 @@ static LANativeParts *LAResolveNativeParts(UIView *root, const char **failure) {
     Class sequence=objc_getClass("_UIInterfaceActionRepresentationsSequenceView");
     if (!sequence || ![actions isKindOfClass:sequence] ||
         ![actions isKindOfClass:UIView.class] || ![backdrop isKindOfClass:UIView.class]) return nil;
-    if (failure) *failure="location-backdrop-unsuitable";
     UIView *surface=backdrop;
-    if ([surface isKindOfClass:UIVisualEffectView.class]) {
-        UIVisualEffectView *effectView=(UIVisualEffectView *)surface;
-        if (![effectView.effect isKindOfClass:UIBlurEffect.class] || effectView.contentView.subviews.count) return nil;
-    } else if (object_getClass(surface)!=UIView.class || surface.subviews.count || !surface.backgroundColor) {
-        return nil;
-    }
-    CGRect frame=surface.frame;
-    if (!isfinite(frame.origin.x) || !isfinite(frame.origin.y) || !isfinite(frame.size.width) ||
-        !isfinite(frame.size.height) || CGRectIsEmpty(frame)) return nil;
-    if (![actions isDescendantOfView:group] || surface==group || ![surface isDescendantOfView:group] ||
+    if (backdropClass) *backdropClass=object_getClassName(surface);
+    if (failure) *failure="location-backdrop-hierarchy";
+    UIView *parent=surface.superview;
+    if (!parent || surface.window!=root.window || ![actions isDescendantOfView:group] ||
+        surface==group || ![surface isDescendantOfView:group] ||
         [actions isDescendantOfView:surface] || [header isDescendantOfView:surface] ||
-        [surface isDescendantOfView:actions] || [surface isDescendantOfView:header] ||
-        CGRectIsEmpty(surface.bounds) || CGRectIsInfinite(surface.bounds) ||
-        !CGAffineTransformIsIdentity(surface.transform)) return nil;
+        [surface isDescendantOfView:actions] || [surface isDescendantOfView:header]) return nil;
+    if (location) {
+        // The identified location prompt provides a separate backgroundView.
+        // Its private material and internal drawing subviews need not be plain UIKit.
+        if (failure) *failure="location-backdrop-interactive";
+        NSMutableArray<UIView *> *pending=[NSMutableArray arrayWithObject:surface];
+        for (NSUInteger i=0;i<pending.count;i++) {
+            UIView *view=pending[i];
+            if ([view isKindOfClass:UIControl.class] || view.isAccessibilityElement ||
+                (view.userInteractionEnabled && view.gestureRecognizers.count)) return nil;
+            NSArray<UIView *> *children=view.subviews;
+            if (pending.count+children.count>192) return nil;
+            [pending addObjectsFromArray:children];
+        }
+    } else {
+        // Keep generic alerts on the existing, narrower background allowlist.
+        if ([surface isKindOfClass:UIVisualEffectView.class]) {
+            UIVisualEffectView *effectView=(UIVisualEffectView *)surface;
+            if (![effectView.effect isKindOfClass:UIBlurEffect.class] || effectView.contentView.subviews.count) return nil;
+        } else if (object_getClass(surface)!=UIView.class || surface.subviews.count || !surface.backgroundColor) {
+            return nil;
+        }
+    }
+    if (failure) *failure="location-backdrop-transform";
+    CGAffineTransform transform=surface.transform;
+    if (location) {
+        if (!CATransform3DIsAffine(surface.layer.transform) || transform.b!=0 || transform.c!=0 ||
+            !(transform.a>0 && transform.d>0)) return nil;
+    } else if (!CGAffineTransformIsIdentity(transform)) return nil;
+    if (failure) *failure="location-backdrop-bounds";
+    CGRect bounds=surface.bounds;
+    if (CGRectIsEmpty(bounds) || CGRectIsInfinite(bounds) || !isfinite(bounds.origin.x) ||
+        !isfinite(bounds.origin.y) || !isfinite(bounds.size.width) || !isfinite(bounds.size.height)) return nil;
+    if (failure) *failure="location-backdrop-frame";
+    CGRect frame=location ? [surface convertRect:bounds toView:parent] : surface.frame;
+    if (!isfinite(frame.origin.x) || !isfinite(frame.origin.y) || !isfinite(frame.size.width) ||
+        !isfinite(frame.size.height) || CGRectIsEmpty(frame) || CGRectIsInfinite(frame)) return nil;
     LANativeParts *parts=[LANativeParts new];
     parts.outer=outer; parts.group=group; parts.header=header; parts.actions=actions; parts.backdrop=surface;
+    parts.backdropFrame=frame;
     return parts;
 }
 
@@ -853,8 +885,9 @@ static void LARestoreNativeParts(UIAlertController *alert) {
     [CATransaction commit];
 }
 
-static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView *map, const char **failure) {
-    LANativeParts *next=LAResolveNativeParts(alert.viewIfLoaded,failure);
+static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView *map, const char **failure,
+                               const char **backdropClass) {
+    LANativeParts *next=LAResolveNativeParts(alert.viewIfLoaded,map!=nil,failure,backdropClass);
     if (map && !next) return NO;
     if (map) {
         if (failure) *failure="location-map-ancestry";
@@ -892,7 +925,7 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
         parts.originalMapRadius=map.layer.cornerRadius;
         parts.originalMapCurve=map.layer.cornerCurve;
         parts.mapWasClipped=map.clipsToBounds;
-        parts.decoration=[[UIView alloc] initWithFrame:backdrop.frame];
+        parts.decoration=[[UIView alloc] initWithFrame:next.backdropFrame];
         parts.decoration.userInteractionEnabled=NO;
         parts.decoration.accessibilityElementsHidden=YES;
         parts.glass=[[UIVisualEffectView alloc] initWithEffect:LAGlassPlatterMaterial(dark)];
@@ -907,7 +940,7 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
         parts.glass.effect=LAGlassPlatterMaterial(dark);
         parts.dark=dark;
     }
-    if (!CGRectEqualToRect(parts.decoration.frame,backdrop.frame)) parts.decoration.frame=backdrop.frame;
+    if (!CGRectEqualToRect(parts.decoration.frame,next.backdropFrame)) parts.decoration.frame=next.backdropFrame;
     CGRect body=parts.decoration.bounds;
     if (!CGRectEqualToRect(parts.glass.frame,body)) parts.glass.frame=body;
     CGFloat radius=MIN(config.cornerRadius,MIN(body.size.width,body.size.height)/2.0);
@@ -1082,18 +1115,27 @@ static void LARecordDesktopRoute(NSString *line) {
 }
 
 static void LATraceRoute(LAPresentation *state, UIAlertController *alert, LAConfig config,
-                         const char *route, const char *reason) {
+                         const char *route, const char *reason, const char *backdropClass) {
     if (!gDesktop || !config.desktopDiagnostics || !state) return;
-    if (state.lastRoute && state.lastReason && strcmp(state.lastRoute,route)==0 && strcmp(state.lastReason,reason)==0) return;
+    if (state.lastRoute && state.lastReason && strcmp(state.lastRoute,route)==0 && strcmp(state.lastReason,reason)==0 &&
+        state.lastBackdropClass==backdropClass) return;
     static unsigned long serial;
     if (!state.traceID) state.traceID=++serial;
     state.lastRoute=route;
     state.lastReason=reason;
-    os_log_with_type(LADesktopLogger(),OS_LOG_TYPE_DEFAULT,
-        "id=%lu class=%{public}s style=%ld route=%{public}s reason=%{public}s",
-        state.traceID,object_getClassName(alert),(long)alert.preferredStyle,route,reason);
-    LARecordDesktopRoute([NSString stringWithFormat:@"id=%lu class=%s style=%ld route=%s reason=%s",
-        state.traceID,object_getClassName(alert),(long)alert.preferredStyle,route,reason]);
+    state.lastBackdropClass=backdropClass;
+    if (backdropClass) {
+        os_log_with_type(LADesktopLogger(),OS_LOG_TYPE_DEFAULT,
+            "id=%lu class=%{public}s style=%ld route=%{public}s reason=%{public}s backdrop=%{public}s",
+            state.traceID,object_getClassName(alert),(long)alert.preferredStyle,route,reason,backdropClass);
+    } else {
+        os_log_with_type(LADesktopLogger(),OS_LOG_TYPE_DEFAULT,
+            "id=%lu class=%{public}s style=%ld route=%{public}s reason=%{public}s",
+            state.traceID,object_getClassName(alert),(long)alert.preferredStyle,route,reason);
+    }
+    LARecordDesktopRoute([NSString stringWithFormat:@"id=%lu class=%s style=%ld route=%s reason=%s%s%.*s",
+        state.traceID,object_getClassName(alert),(long)alert.preferredStyle,route,reason,
+        backdropClass ? " backdrop=" : "",64,backdropClass ?: ""]);
 }
 
 static void LAShowNative(UIAlertController *alert) {
@@ -1115,19 +1157,19 @@ static void LAShowNative(UIAlertController *alert) {
 }
 
 static void LAUseNativeRoute(UIAlertController *alert, LAPresentation *state, LAConfig config,
-                             BOOL permitted, const char *reason) {
+                             BOOL permitted, const char *reason, const char *backdropClass) {
     LAShowNative(alert);
     BOOL canDecorate=permitted && alert.preferredStyle==UIAlertControllerStyleAlert && alert.actions.count;
-    if (canDecorate && LAApplyNativeParts(alert,config,nil,NULL)) {
+    if (canDecorate && LAApplyNativeParts(alert,config,nil,NULL,NULL)) {
         LAUpdateNativeCard(alert,config,NO);
-        LATraceRoute(state,alert,config,"native-glass",reason);
+        LATraceRoute(state,alert,config,"native-glass",reason,backdropClass);
         return;
     }
     LARestoreNativeParts(alert);
     // Keep the older, in-place material fallback for the explicit App setting.
     LAUpdateNativeCard(alert,config,canDecorate && !gDesktop && !config.capsuleButtons);
     BOOL materialOnly=objc_getAssociatedObject(alert,&kNativeStyle)!=nil;
-    LATraceRoute(state,alert,config,materialOnly ? "material-only" : "stock",reason);
+    LATraceRoute(state,alert,config,materialOnly ? "material-only" : "stock",reason,backdropClass);
 }
 
 static LAPane *LAApplyPresentation(UIAlertController *alert, BOOL animated, BOOL rebuild) {
@@ -1140,30 +1182,31 @@ static LAPane *LAApplyPresentation(UIAlertController *alert, BOOL animated, BOOL
         LAConfig config=LAGetConfig();
         const char *excluded=LACommonBlockReason(alert,config);
         if (excluded) {
+            const char *backdropClass=NULL;
             if (strcmp(excluded,"location-native")==0) {
                 LAShowNative(alert);
                 const char *failure="location-host-unmatched";
                 UIView *map=LANativeLocationViewport(alert,&failure);
-                if (map && LAApplyNativeParts(alert,config,map,&failure)) {
+                if (map && LAApplyNativeParts(alert,config,map,&failure,config.desktopDiagnostics ? &backdropClass : NULL)) {
                     LAUpdateNativeCard(alert,config,NO);
-                    LATraceRoute(state,alert,config,"native-glass",excluded);
+                    LATraceRoute(state,alert,config,"native-glass",excluded,backdropClass);
                     return nil;
                 }
                 excluded=failure;
             }
-            LAUseNativeRoute(alert,state,config,NO,excluded);
+            LAUseNativeRoute(alert,state,config,NO,excluded,backdropClass);
             return nil;
         }
         const char *blocked=LAOverlayBlockReason(alert,config);
         if (blocked) {
-            LAUseNativeRoute(alert,state,config,YES,blocked);
+            LAUseNativeRoute(alert,state,config,YES,blocked,NULL);
             return nil;
         }
         UIView *root=alert.viewIfLoaded;
         UIView *host=alert.presentationController.containerView ?: root.superview;
         if (!root || !host || root==host || [host isKindOfClass:UIWindow.class] || !host.window || CGRectIsEmpty(host.bounds) ||
             [host isDescendantOfView:root] || (root.superview && ![root isDescendantOfView:host])) {
-            LAUseNativeRoute(alert,state,config,YES,"host-unavailable");
+            LAUseNativeRoute(alert,state,config,YES,"host-unavailable",NULL);
             return nil;
         }
         LAPane *pane=objc_getAssociatedObject(alert,&kPane);
@@ -1173,7 +1216,7 @@ static LAPane *LAApplyPresentation(UIAlertController *alert, BOOL animated, BOOL
             NSMutableSet<UITextField *> *placed=[NSMutableSet new];
             for (LAFieldPlacement *saved in pane.inputs) [placed addObject:saved.field];
             inputs=LAInputPlacements(alert,root,placed);
-            if (!inputs) { LAUseNativeRoute(alert,state,config,YES,"input-hierarchy"); return nil; }
+            if (!inputs) { LAUseNativeRoute(alert,state,config,YES,"input-hierarchy",NULL); return nil; }
         }
         LARestoreNativeParts(alert);
         LAUpdateNativeCard(alert,config,NO);
@@ -1203,7 +1246,7 @@ static LAPane *LAApplyPresentation(UIAlertController *alert, BOOL animated, BOOL
             [NSLayoutConstraint activateConstraints:pane.hostConstraints];
         }
         if (pane.superview!=host || pane.window!=host.window) {
-            LAUseNativeRoute(alert,state,config,YES,"host-changed");
+            LAUseNativeRoute(alert,state,config,YES,"host-changed",NULL);
             return nil;
         }
         [pane mountInputs:inputs];
@@ -1211,7 +1254,7 @@ static LAPane *LAApplyPresentation(UIAlertController *alert, BOOL animated, BOOL
         if (moved) {
             [pane setNeedsLayout];
             [pane layoutIfNeeded];
-            if (CGRectIsEmpty(pane.card.bounds)) { LAUseNativeRoute(alert,state,config,YES,"empty-layout"); return nil; }
+            if (CGRectIsEmpty(pane.card.bounds)) { LAUseNativeRoute(alert,state,config,YES,"empty-layout",NULL); return nil; }
         }
         if (objc_getAssociatedObject(alert,&kPresentation)!=state || state.closing || alert.isBeingDismissed) return nil;
         if (root.alpha!=0) root.alpha=0;
@@ -1220,7 +1263,7 @@ static LAPane *LAApplyPresentation(UIAlertController *alert, BOOL animated, BOOL
         if (host.subviews.lastObject!=pane) [host bringSubviewToFront:pane];
         if (moved || rebuild || inputs.count) [pane setNeedsLayout];
         if (moved && animated) [pane enter];
-        LATraceRoute(state,alert,config,"overlay",pane.homeRemovalOrder ? "home-removal-order" : "mounted");
+        LATraceRoute(state,alert,config,"overlay",pane.homeRemovalOrder ? "home-removal-order" : "mounted",NULL);
         return pane;
     } @finally { state.updating=NO; }
 }
@@ -1315,7 +1358,7 @@ static void LADidDisappear(UIAlertController *alert, SEL sel, BOOL animated) {
     LARestoreNativeParts(alert);
     LAUpdateNativeCard(alert,(LAConfig){0},NO);
     LAShowNative(alert);
-    if (state.traceID) LATraceRoute(state,alert,LAGetConfig(),"restored","did-disappear");
+    if (state.traceID) LATraceRoute(state,alert,LAGetConfig(),"restored","did-disappear",NULL);
     objc_setAssociatedObject(alert,&kPresentation,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 

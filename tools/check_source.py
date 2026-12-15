@@ -310,12 +310,25 @@ def check_native_routes() -> None:
     assert route.index("LACommonBlockReason(") < route.index("LAOverlayBlockReason(")
     excluded = route.split("if (excluded) {", 1)[1].split("const char *blocked=", 1)[0]
     assert 'strcmp(excluded,"location-native")==0' in excluded
-    assert "LAApplyNativeParts(alert,config,map,&failure)" in excluded
+    assert "LAApplyNativeParts(alert,config,map,&failure,config.desktopDiagnostics ? &backdropClass : NULL)" in excluded
     assert 'excluded=failure;' in excluded
     for reason in ('location-host-unmatched', 'location-group-unmatched', 'location-header-unmatched',
-                   'location-backdrop-unsuitable', 'location-map-geometry', 'location-decoration-unattached'):
+                   'location-backdrop-hierarchy', 'location-backdrop-interactive', 'location-backdrop-transform',
+                   'location-backdrop-bounds', 'location-backdrop-frame', 'location-map-geometry',
+                   'location-decoration-unattached'):
         assert f'"{reason}"' in src
-    assert "LAUseNativeRoute(alert,state,config,NO,excluded)" in excluded
+    assert "LAUseNativeRoute(alert,state,config,NO,excluded,backdropClass)" in excluded
+    resolver = native.split("static void LARestoreNativeParts(", 1)[0]
+    assert 'if (backdropClass) *backdropClass=object_getClassName(surface);' in resolver
+    location, generic = resolver.split('    if (location) {', 1)[1].split('    } else {', 1)
+    assert 'view.gestureRecognizers.count' in location and 'UIControl.class' in location
+    assert 'UIBlurEffect' not in location and 'UIBlurEffect.class' in generic
+    assert 'location ? [surface convertRect:bounds toView:parent] : surface.frame' in resolver
+    assert 'LAResolveNativeParts(alert.viewIfLoaded,map!=nil,failure,backdropClass)' in native
+    assert 'initWithFrame:next.backdropFrame' in native
+    assert '[map isDescendantOfView:next.backdrop]' in native
+    assert '[next.backdrop isDescendantOfView:map]' in native
+    assert 'backdrop=%{public}s' in src
     assert "return nil;" in excluded and "root.hidden=YES" not in excluded
     assert native.index("map.window!=next.group.window") < native.index("[map convertRect:")
     assert "if (attached && map && !parts.mapRounded)" in native
