@@ -431,7 +431,14 @@ def check_native_routes() -> None:
     assert 'LAResolveMapSurface(' in surfaces and 'LASetMapSpan(v,target);' in surfaces
     assert 'UIControl.class' in surfaces and 'UIImageView.class' in surfaces and 'v.layer.mask' in surfaces
     assert 'LAMapHorizontalSpan(final)' in surfaces and 'LARestoreMapSurfaces(parts);' in surfaces
-    assert align.index('!LAMapSurface(map,&kind)') < align.index('LASetMapSpan(map,wanted)')
+    assert align.index('!LAMapSurface(map,&remote)') < align.index('LASetMapSpan(map,wanted)')
+    assert 'LAMapSurface(host,&remote)' in surfaces and 'BOOL *isRemote' in surfaces
+    assert surfaces.index('objc_getClass("_UISizeTrackingView")') < surfaces.index('objc_getClass("MKMapView")')
+    assert 'for (UIView *v in host.subviews)' in surfaces and 'objc_getClass("CALayerHost")' in surfaces
+    remote = surfaces.split('if (remote) {',1)[1].split('*reason="location-map-surface-geometry"',1)[0]
+    assert 'convertRect:surface.bounds toView:host' in remote
+    assert remote.index('LARemoteMapCovers(') < remote.index('location-map-remote-frame') < remote.index('return YES;')
+    assert not re.search(r'LASetMapSpan|LAResolveMapSurface\(|\.(frame|bounds|transform|center)\s*=(?!=)', remote)
     assert 'return LAResizeMapSurfaces(parts,reason);' in align and 'location-map-width-aligned' not in native
     for removed in ('map-check=', 'map-host=', 'map-tree=', 'mapChecksStarted',
                     'LARecordMapTree', 'LACheckMapAfterLayout', '@[@40,@250,@850]'):

@@ -1356,26 +1356,41 @@ static void LARestoreLocationMapWidth(LANativeParts *parts) {
     LAUpdateMapClips(parts,nil);
 }
 
-// Follow just one full-height path to a native map or a remote service
-// boundary. A precision control, label, scroll view or bitmap isn't a map.
-static UIView *LAMapSurface(UIView *host, const char **reason) {
-    Class remote=objc_getClass("_UIRemoteView"), local=objc_getClass("MKMapView");
-    Class context=objc_getClass("CALayerHost");
-    NSMutableArray<UIView *> *queue=[NSMutableArray arrayWithObject:host];
+// A _UISizeTrackingView owns the visible crop. Its direct service canvas
+// can be screen-sized; never run the local equal-height test on that canvas.
+static UIView *LAMapSurface(UIView *host, BOOL *isRemote) {
+    *isRemote=NO;
+    if (!host.window || host.hidden || host.alpha<=.01) return nil;
+    Class tracking=objc_getClass("_UISizeTrackingView");
+    Class remote=objc_getClass("_UIRemoteView"), context=objc_getClass("CALayerHost");
     UIView *found=nil;
+    if (tracking && [host isKindOfClass:tracking]) {
+        if (!remote || !context) return nil;
+        for (UIView *v in host.subviews) {
+            if (![v isKindOfClass:remote] || v.hidden || v.alpha<=.01) continue;
+            if (found || v.window!=host.window || ![v.layer isKindOfClass:context] ||
+                !LALocationRectUsable(v.bounds)) return nil;
+            found=v;
+        }
+        *isRemote=found!=nil;
+        return found;
+    }
+    // Local MapKit only. Do not enter an unidentified service hierarchy.
+    Class local=objc_getClass("MKMapView");
+    if (!local) return nil;
+    NSMutableArray<UIView *> *queue=[NSMutableArray arrayWithObject:host];
     for (NSUInteger i=0;i<queue.count;i++) {
         UIView *v=queue[i];
         if (v.hidden || v.alpha<=.01 || v.window!=host.window || [v isKindOfClass:UIControl.class] ||
             [v isKindOfClass:UIImageView.class] || [v isKindOfClass:UILabel.class] ||
-            [v isKindOfClass:UIScrollView.class] || [v isKindOfClass:UIVisualEffectView.class]) continue;
+            [v isKindOfClass:UIScrollView.class] || [v isKindOfClass:UIVisualEffectView.class] ||
+            (remote && [v isKindOfClass:remote]) || (context && [v.layer isKindOfClass:context])) continue;
         if (v!=host && (fabs(CGRectGetHeight(v.bounds)-CGRectGetHeight(host.bounds))>1 ||
                         CGRectGetWidth(v.bounds)<120)) continue;
-        BOOL native=local && [v isKindOfClass:local];
-        if (native || (remote && [v isKindOfClass:remote]) || (context && [v.layer isKindOfClass:context])) {
-            if (found && ![v isDescendantOfView:found]) return nil;
+        if ([v isKindOfClass:local]) {
+            if (found) return nil;
             found=v;
-            *reason=native ? "location-map-local-frame" : "location-map-remote-frame";
-            if (native) continue; // MapKit owns its tiles, annotations and camera.
+            continue;
         }
         if (queue.count+v.subviews.count>64) return nil;
         [queue addObjectsFromArray:v.subviews];
@@ -1387,10 +1402,24 @@ static UIView *LAMapSurface(UIView *host, const char **reason) {
 // a 300 pt panel. Resize from outside in, re-reading after each layout.
 static BOOL LAResizeMapSurfaces(LANativeParts *parts, const char **reason) {
     UIView *host=parts.mapViewport;
-    const char *kind=NULL;
-    UIView *surface=LAMapSurface(host,&kind);
+    BOOL remote=NO;
+    UIView *surface=LAMapSurface(host,&remote);
     *reason="location-map-surface-unmatched";
     if (!surface) return NO;
+    if (remote) {
+        *reason="location-map-remote-coverage";
+        if (surface.superview!=host || !LAOwnsMapSpan(parts,host) || !host.clipsToBounds ||
+            surface.layer.mask || host.layer.mask || !CATransform3DIsIdentity(host.layer.sublayerTransform)) return NO;
+        CGAffineTransform t=surface.transform;
+        if (!CATransform3DIsAffine(surface.layer.transform) || t.b!=0 || t.c!=0 || !(t.a>0 && t.d>0)) return NO;
+        CGRect canvas=[surface convertRect:surface.bounds toView:host], box=host.bounds;
+        if (!LALocationRectUsable(canvas) || !LALocationRectUsable(box) ||
+            !LARemoteMapCovers(LAMapHorizontalSpan(canvas),LAMapHorizontalSpan(box),
+                CGRectGetMinY(canvas),CGRectGetHeight(canvas),CGRectGetMinY(box),CGRectGetHeight(box))) return NO;
+        *reason="location-map-remote-frame"; // Coverage is not proof of remote pixels.
+        return YES;
+    }
+
     *reason="location-map-surface-geometry";
     NSMutableArray<UIView *> *path=[NSMutableArray new];
     for (UIView *v=surface;v!=host;v=v.superview) {
@@ -1436,7 +1465,7 @@ static BOOL LAResizeMapSurfaces(LANativeParts *parts, const char **reason) {
     if (!LAOwnsMapSpan(parts,host) || !host.window || surface.window!=host.window) return NO;
     CGRect final=[surface convertRect:surface.bounds toView:host];
     if (!LALocationRectUsable(final) || !LAMapSpanEqual(LAMapHorizontalSpan(final),LAMapHorizontalSpan(host.bounds))) return NO;
-    *reason=kind; // Geometry at the service boundary, not proof of remote pixels.
+    *reason="location-map-local-frame";
     return YES;
 }
 
@@ -1461,8 +1490,8 @@ static BOOL LAAlignLocationMap(UIView *root, LANativeParts *parts, const char **
     // Never expand and immediately undo the panel while the map is loading.
     // Re-resolve after layout too, since UIKit can replace a remote view.
     *reason="location-map-surface-unmatched";
-    const char *kind=NULL;
-    if (!LAMapSurface(map,&kind)) return NO;
+    BOOL remote=NO;
+    if (!LAMapSurface(map,&remote)) return NO;
     // Only release lateral clipping within this alert. Do not reveal hidden
     // rows in a scrolling header, remove masks, or modify a window.
     *reason="location-map-width-clipped";

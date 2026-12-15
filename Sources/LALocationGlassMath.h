@@ -41,4 +41,17 @@ static inline int LAResolveMapSurface(LAMapSpan child, LAMapSpan parent, double 
     *out=parent;
     return 1;
 }
+
+// Both rectangles are in host coordinates. A screen-sized service canvas
+// need only cover the viewport, not have the same origin or dimensions.
+static inline int LARemoteMapCovers(LAMapSpan canvas, LAMapSpan viewport,
+                                    double top, double height, double y, double h) {
+    if (!isfinite(canvas.x) || !isfinite(canvas.width) || !isfinite(viewport.x) ||
+        !isfinite(viewport.width) || !isfinite(top) || !isfinite(height) ||
+        !isfinite(y) || !isfinite(h) || viewport.width<120 || h<60 ||
+        canvas.width<120 || height<60) return 0;
+    double left=viewport.x-canvas.x, above=y-top;
+    return left>=-.5 && above>=-.5 && canvas.width-left>=viewport.width-.5 &&
+           height-above>=h-.5;
+}
 #endif

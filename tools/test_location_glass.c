@@ -32,7 +32,27 @@ int main(void) {
     assert(near(result.x+result.width-native.x-native.width,15));
     assert(near(result.x,14) && near(width-result.width-result.x,14));
     assert(!LAMapSpanEqual(result,native));
-    // A correct outer span does not mean the remote view grew with it.
+    // Screen-sized remote canvas vs. a cropped viewport. Vary the unobserved
+    // height and origin; do not assume a particular service anchor.
+    LAMapSpan full={0,430}, viewport={center-result.width/2,result.width};
+    assert(near(viewport.x,65) && near(viewport.width,300));
+    assert(LARemoteMapCovers(full,viewport,0,932,319,180));
+    assert(LARemoteMapCovers((LAMapSpan){-65,430},(LAMapSpan){0,300},-319,932,0,180));
+    assert(LARemoteMapCovers(viewport,viewport,0,180,0,180));
+    assert(!LARemoteMapCovers((LAMapSpan){80,270},viewport,0,180,0,180));
+    assert(!LARemoteMapCovers((LAMapSpan){66,430},viewport,0,180,0,180));
+    assert(!LARemoteMapCovers((LAMapSpan){-66,430},viewport,0,180,0,180));
+    assert(!LARemoteMapCovers(full,viewport,1,932,0,180));
+    assert(!LARemoteMapCovers(full,viewport,-2,181,0,180));
+    assert(!LARemoteMapCovers(full,viewport,0,179,0,180));
+    assert(!LARemoteMapCovers(full,viewport,NAN,932,0,180));
+    assert(!LARemoteMapCovers((LAMapSpan){0,INFINITY},viewport,0,932,0,180));
+    for (int x=-140; x<=10; ++x) for (int y=-760; y<=10; ++y) {
+        int covered=LARemoteMapCovers((LAMapSpan){x,430},(LAMapSpan){0,300},y,932,0,180);
+        assert(covered==(x>=-130 && x<=0 && y>=-752 && y<=0));
+    }
+    puts("REMOTE_MAP_OK 270 -> 300 inside 430, all four edges + 116421 origin pairs");
+    // Local full-height children may need a separate frame adjustment.
     LAMapSpan inner, wide={0,300};
     for (int shift=-10;shift<=10;shift++) for (int delta=-10;delta<=30;delta++) {
         LAMapSpan parent={shift,270+delta};

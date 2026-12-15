@@ -13,7 +13,7 @@ from mkdeb import build_deb
 
 PACKAGE_ID = "com.ning.liquidalert"
 PACKAGE_NAME = "LiquidAlert"
-VERSION = "0.2.25"
+VERSION = "0.2.26"
 MIN_IOS = "15.0"
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
