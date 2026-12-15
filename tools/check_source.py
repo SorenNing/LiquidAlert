@@ -378,6 +378,20 @@ def check_native_routes() -> None:
     assert 'LAResolveActionStrip(CGRectGetWidth(body)' in height and 'LAActionStripY(strip,' in capsules
     assert 'body.size.height=LAActionStripHeight(' in height and '*glassFrame=body;' in height
     assert 'body.origin' not in height and 'body.size.width=' not in height
+    assert height.index('body.size.height=LAActionStripHeight(') < height.index('LACenterLocationCard(')
+    center = native.split('static BOOL LACenterLocationCard(',1)[1].split('static void LAClearLocationDenial(',1)[0]
+    assert 'window.windowScene.screen.coordinateSpace' in center
+    assert center.count('LACenteredOrigin(')==2 and '*body=[parent convertRect:target fromView:window]' in center
+    assert 'carrier==window' in center and 'parts.centerOriginal;' in native
+    assert 'shift.tx+=goal.x-now.x;' in center and 'shift.ty+=goal.y-now.y;' in center
+    assert 'LARestoreLocationCenter(parts);' in native and 'LAClearLocationDenial(parts);' in native
+    denial = native.split('static BOOL LAUpdateLocationDenial(',1)[1].split('static void LARestoreLocationExtent(',1)[0]
+    assert 'LAConfirmedActionSlot(row,occupied' in denial and 'LAActionStripY(strip,(unsigned)row)' in denial
+    assert 'CGRectContainsPoint(v.bounds,[v convertPoint:point fromView:card])' in denial
+    assert 'caption.text=denial.title;' in denial and 'caption.textColor=UIColor.systemRedColor;' in denial
+    assert 'caption.userInteractionEnabled=NO;' in denial and 'caption.isAccessibilityElement=NO;' in denial
+    assert 'location-centered-denial' in native and 'extended=LAUpdateLocationDenial(alert,parts,strip);' in native
+    assert not re.search(r'sendActions|addTarget|handler|dismiss|actions\[', denial)
     assert 'LAActionStripTop(*strip)' in height and 'LARestoreLocationExtent(parts);' in native
     assert 'CGAffineTransformMake(1,0,0,sy,0,ty)' in height
     assert 'CGAffineTransformMake(1,0,0,1/sy,0,0)' in height

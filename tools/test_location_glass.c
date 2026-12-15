@@ -26,6 +26,18 @@ int main(void) {
     assert(near(strip.bottom,454) && near(LAActionStripHeight(392,strip)-392,62));
     assert(near(LAActionStripHeight(454,strip),454) && near(LAActionStripHeight(480,strip),480));
     assert(near(strip.bottom-LAActionStripY(strip,2)-strip.height,14));
+    // Final 328 x 454 card on the 430 x 932 display, not the inset safe-area center.
+    double x=LACenteredOrigin(0,430,width), y=LACenteredOrigin(0,932,strip.bottom);
+    assert(near(x,51) && near(y,239) && near(y+strip.bottom/2,466));
+    assert(near(y+LAActionStripY(strip,2)+25,654));
+    assert(near(LACenteredOrigin(-24,844,480),158));
+    assert(near(LACenteredOrigin(0,932,480),226));
+    assert(LANativeActionSlot(44,132,3)==-1 && LANativeActionSlot(NAN,132,3)==-1);
+    assert(LAConfirmedActionSlot(2,3,3)==2 && LAConfirmedActionSlot(-1,3,3)==2);
+    assert(LAConfirmedActionSlot(-1,5,3)==1 && LAConfirmedActionSlot(0,6,3)==0);
+    assert(LAConfirmedActionSlot(-1,1,3)==-1 && LAConfirmedActionSlot(1,3,3)==-1);
+    assert(LAConfirmedActionSlot(3,3,3)==-1 && LAConfirmedActionSlot(-1,7,3)==-1);
+    puts("LOCATION_CENTER_OK (215,466), native denial center y=654, ambiguous rows rejected");
     assert(!LAResolveActionStrip(width,NAN,132,3,&strip));
     assert(!LAResolveActionStrip(width,260,0,3,&strip));
     for (unsigned n=2;n<=8;n++) for (unsigned h=36;h<=72;h++) {

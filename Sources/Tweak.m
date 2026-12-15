@@ -830,6 +830,13 @@ static CGFloat LAHorizontalProjection(UIView *view, UIWindow *window) {
 @property(nonatomic,copy) NSArray<CALayer *> *actionCapsules;
 @property(nonatomic,strong) NSMapTable<UIView *,NSValue *> *hostHeights;
 @property(nonatomic,strong) NSHashTable<UIView *> *textViews;
+@property(nonatomic,weak) UIView *centerCarrier;
+@property(nonatomic) CGAffineTransform centerOriginal;
+@property(nonatomic) CGAffineTransform centerApplied;
+@property(nonatomic,weak) UILabel *denialSource;
+@property(nonatomic,strong) UILabel *denialCaption;
+@property(nonatomic,strong) UIColor *denialInk;
+@property(nonatomic,copy) NSAttributedString *denialRich;
 @property(nonatomic) CGAffineTransform stripTransform;
 @property(nonatomic) CGAffineTransform textTransform;
 @property(nonatomic,weak) CALayer *entryLayer;
@@ -997,7 +1004,154 @@ static void LASetHostHeight(UIView *host, CGFloat height) {
     host.autoresizesSubviews=resize;
 }
 
+// Translate the existing alert branch, never the window/dimmer or a map alone.
+// A decoration mounted outside that branch gets the very same screen rect.
+static void LARestoreLocationCenter(LANativeParts *parts) {
+    UIView *carrier=parts.centerCarrier;
+    if (carrier && CGAffineTransformEqualToTransform(carrier.transform,parts.centerApplied))
+        carrier.transform=parts.centerOriginal;
+    parts.centerCarrier=nil;
+}
+
+static BOOL LACenterLocationCard(UIView *root, LANativeParts *parts, CGRect *body) {
+    UIView *parent=parts.decoration.superview;
+    UIWindow *window=parent.window;
+    CGRect current=[parent convertRect:*body toView:window];
+    id<UICoordinateSpace> screen=window.windowScene.screen.coordinateSpace;
+    CGRect display=screen ? [window convertRect:screen.bounds fromCoordinateSpace:screen] : window.bounds;
+    if (!LALocationRectUsable(current) || !LALocationRectUsable(display)) return NO;
+    CGRect target=current;
+    target.origin.x=LACenteredOrigin(CGRectGetMinX(display),CGRectGetWidth(display),CGRectGetWidth(current));
+    target.origin.y=LACenteredOrigin(CGRectGetMinY(display),CGRectGetHeight(display),CGRectGetHeight(current));
+    CGRect safe=UIEdgeInsetsInsetRect(window.bounds,window.safeAreaInsets);
+    if (!CGRectContainsRect(CGRectInset(safe,-.5,-.5),target)) return NO;
+
+    // Include card-sized clipping/hit-test wrappers but stop at the full-screen host.
+    UIView *carrier=parts.centerCarrier ?: parts.group;
+    if (!carrier || carrier==window || ![parts.group isDescendantOfView:carrier] ||
+        ![carrier isDescendantOfView:root]) return NO;
+    if (!parts.centerCarrier) {
+        while (carrier!=root) {
+            UIView *up=carrier.superview;
+            CGRect box=LACardRectInWindow(up,window);
+            if (!up || up==window || !LALocationRectUsable(box) ||
+                CGRectGetHeight(box)>CGRectGetHeight(target)+16 || CGRectGetWidth(box)>CGRectGetWidth(target)+16 ||
+                CGRectGetHeight(box)>=CGRectGetHeight(display)-1 || [up isKindOfClass:UIScrollView.class]) break;
+            carrier=up;
+        }
+    }
+    UIView *owner=carrier.superview;
+    if (!owner || !CATransform3DIsAffine(carrier.layer.transform)) return NO;
+    CGPoint now=[owner convertPoint:current.origin fromView:window];
+    CGPoint goal=[owner convertPoint:target.origin fromView:window];
+    CGAffineTransform shift=carrier.transform;
+    if (!parts.centerCarrier || !CGAffineTransformEqualToTransform(shift,parts.centerApplied))
+        parts.centerOriginal=shift;
+    shift.tx+=goal.x-now.x;
+    shift.ty+=goal.y-now.y;
+    if (!isfinite(shift.tx) || !isfinite(shift.ty)) return NO;
+    parts.centerCarrier=carrier;
+    if (fabs(goal.x-now.x)>.01 || fabs(goal.y-now.y)>.01) carrier.transform=shift;
+    parts.centerApplied=carrier.transform;
+    CGRect content=LACardRectInWindow(parts.backdrop,window);
+    if (!LALocationRectUsable(content) || fabs(CGRectGetMidX(content)-CGRectGetMidX(target))>.5 ||
+        fabs(CGRectGetMinY(content)-CGRectGetMinY(target))>.5) return NO;
+    *body=[parent convertRect:target fromView:window];
+    return LALocationRectUsable(*body);
+}
+
+static void LAClearLocationDenial(LANativeParts *parts) {
+    UILabel *source=parts.denialSource;
+    if (source && [source.textColor isEqual:UIColor.clearColor] &&
+        [LAHomeActionKey(LAActionLabelTitle(source)) isEqualToString:LAHomeActionKey(parts.denialCaption.text)]) {
+        source.textColor=parts.denialInk;
+        if (parts.denialRich) source.attributedText=parts.denialRich;
+    }
+    parts.denialSource=nil;
+    parts.denialInk=nil;
+    parts.denialRich=nil;
+    [parts.denialCaption removeFromSuperview];
+    parts.denialCaption=nil;
+}
+
+// Draw only the confirmed refusal title in the unclipped, non-interactive
+// decoration. UIKit keeps its action, label, accessibility and touch handling.
+// Use native row coordinates, not the action array order or the last index.
+static BOOL LAUpdateLocationDenial(UIAlertController *alert, LANativeParts *parts, LAActionStrip strip) {
+    NSArray<UIAlertAction *> *actions=alert.actions;
+    NSArray<NSString *> *denyKeys=@[@"不允许",@"不允許",@"don’tallow",@"don'tallow",@"拒绝",@"拒絕",@"deny"];
+    UIAlertAction *denial=nil, *cancel=nil;
+    NSMutableSet<NSString *> *names=[NSMutableSet new];
+    for (UIAlertAction *action in actions) {
+        NSString *key=LAHomeActionKey(action.title);
+        if (!key.length || [names containsObject:key]) return NO;
+        [names addObject:key];
+        if (action.style==UIAlertActionStyleCancel) cancel=action;
+        if ([denyKeys containsObject:key]) {
+            if (denial) return NO;
+            denial=action;
+        }
+    }
+    if (!denial) denial=cancel;
+    if (!denial) {
+        LAClearLocationDenial(parts);
+        return YES;
+    }
+    NSString *key=LAHomeActionKey(denial.title);
+    UIView *sequence=parts.actions;
+    UILabel *native=nil;
+    int row=-1;
+    unsigned occupied=0;
+    for (UILabel *label in parts.textViews) {
+        NSString *name=LAHomeActionKey(LAActionLabelTitle(label));
+        if (!name.length || ![names containsObject:name] || CGRectIsEmpty(label.bounds)) continue;
+        CGRect rect=[label convertRect:label.bounds toView:sequence];
+        int slot=LANativeActionSlot(CGRectGetMidY(rect)-CGRectGetMinY(sequence.bounds),
+                                    CGRectGetHeight(sequence.bounds),(unsigned)actions.count);
+        if (slot<0) continue;
+        if ([name isEqualToString:key]) {
+            if (row>=0 && row!=slot) return NO;
+            row=slot;
+            if (!native || (!label.hidden && label.alpha>.01)) native=label;
+        } else if (!label.hidden && label.alpha>.01) occupied|=1u<<slot;
+    }
+    row=LAConfirmedActionSlot(row,occupied,(unsigned)actions.count);
+    if (row<0) return NO;
+    UIView *card=parts.decoration;
+    CGFloat mid=LAActionStripY(strip,(unsigned)row)+strip.height/2;
+    CGPoint point=CGPointMake(CGRectGetMidX(card.bounds),mid);
+    for (UIView *v=sequence;v && v!=card.window;v=v.superview) {
+        if (!CGRectContainsPoint(v.bounds,[v convertPoint:point fromView:card])) return NO;
+    }
+    if (parts.denialSource!=native || ![parts.denialCaption.text isEqualToString:denial.title])
+        LAClearLocationDenial(parts);
+    UILabel *caption=parts.denialCaption;
+    if (!caption) {
+        caption=[UILabel new];
+        caption.userInteractionEnabled=NO;
+        caption.isAccessibilityElement=NO;
+        caption.textAlignment=NSTextAlignmentCenter;
+        caption.textColor=UIColor.systemRedColor;
+        caption.text=denial.title;
+        [card addSubview:caption];
+        parts.denialCaption=caption;
+    }
+    UIFont *font=native.font ?: [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    if (![caption.font isEqual:font]) caption.font=font;
+    CGRect rect=CGRectMake(point.x-strip.width/2,mid-strip.height/2,strip.width,strip.height);
+    if (!CGRectEqualToRect(caption.frame,rect)) caption.frame=rect;
+    caption.alpha=denial.enabled ? 1 : .45;
+    if (native && ![native.textColor isEqual:UIColor.clearColor]) {
+        parts.denialSource=native;
+        parts.denialInk=native.textColor;
+        parts.denialRich=native.attributedText;
+        native.textColor=UIColor.clearColor;
+    }
+    return YES;
+}
+
 static void LARestoreLocationExtent(LANativeParts *parts) {
+    LAClearLocationDenial(parts);
     UIView *sequence=parts.actions;
     if (parts.textViews && CGAffineTransformEqualToTransform(sequence.transform,parts.stripTransform))
         sequence.transform=CGAffineTransformIdentity;
@@ -1010,6 +1164,7 @@ static void LARestoreLocationExtent(LANativeParts *parts) {
         if (fabs(CGRectGetHeight(host.bounds)-saved.y)<.01) LASetHostHeight(host,saved.x);
     }
     parts.hostHeights=nil;
+    LARestoreLocationCenter(parts);
 }
 
 // Adjust one continuous native coordinate space, not individual action frames.
@@ -1033,9 +1188,10 @@ static BOOL LAExtendLocationBottom(UIAlertController *alert, LANativeParts *part
     CGFloat h=CGRectGetHeight(sequence.bounds);
     if (!LALocationRectUsable(panel) || top<0 || !LAResolveActionStrip(CGRectGetWidth(body),top,h,(unsigned)count,strip)) return NO;
     body.size.height=LAActionStripHeight(CGRectGetHeight(body),*strip);
+    if (!LACenterLocationCard(alert.viewIfLoaded,parts,&body)) return NO;
     CGRect projected=[parent convertRect:body toView:window];
-    CGRect safe=UIEdgeInsetsInsetRect(window.bounds,window.safeAreaInsets);
-    if (!LALocationRectUsable(projected) || CGRectGetMaxY(projected)>CGRectGetMaxY(safe)+.5) return NO;
+    panel=[map convertRect:map.bounds toView:parent];
+    if (fabs(CGRectGetMaxY(panel)-CGRectGetMinY(body)-top)>.5) return NO;
     CGRect slots=body;
     slots.origin.y+=LAActionStripTop(*strip);
     slots.size.height=strip->pitch*count;
@@ -1056,7 +1212,7 @@ static BOOL LAExtendLocationBottom(UIAlertController *alert, LANativeParts *part
             [queue addObjectsFromArray:v.subviews];
         }
     }
-    if (texts.count<count) return NO;
+    if (texts.count+1<count) return NO;
     if (!parts.hostHeights) parts.hostHeights=[NSMapTable weakToStrongObjectsMapTable];
     BOOL inside=YES;
     for (UIView *host=owner; host && host!=window; host=host.superview) {
@@ -1256,16 +1412,23 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
     BOOL attached=parts.decoration.superview==parent && parts.decoration.window==backdrop.window;
     LAActionStrip strip={0};
     BOOL extended=attached && map && config.capsuleButtons && LAExtendLocationBottom(alert,parts,&glassFrame,&strip);
+    if (extended) {
+        if (!CGRectEqualToRect(parts.decoration.frame,glassFrame)) parts.decoration.frame=glassFrame;
+        extended=LAUpdateLocationDenial(alert,parts,strip);
+    }
     if (!extended && map) {
         LARestoreLocationExtent(parts);
         LAClearNativeActionCapsules(parts);
+        CGRect stock=[backdrop convertRect:backdrop.bounds toView:parent];
+        glassFrame=CGRectInset(stock,-(CGRectGetWidth(glassFrame)-CGRectGetWidth(stock))/2,0);
     }
     if (!CGRectEqualToRect(parts.decoration.frame,glassFrame)) parts.decoration.frame=glassFrame;
     if (attached && !backdrop.hidden) backdrop.hidden=YES;
     if (attached && wideGlass) state.locationUsesWideGlass=YES;
     if (extended) LAUpdateNativeActionCapsules(alert,parts,strip,dark);
     if (attached && map && config.capsuleButtons && layoutReason)
-        *layoutReason=extended ? "location-action-extended" : "location-action-area-pending";
+        *layoutReason=extended ? (parts.denialCaption ? "location-centered-denial" : "location-action-extended")
+                               : "location-action-area-pending";
     CGRect body=parts.decoration.bounds;
     if (!CGRectEqualToRect(parts.glass.frame,body)) parts.glass.frame=body;
     CGFloat radius=MIN(config.cornerRadius,MIN(body.size.width,body.size.height)/2.0);

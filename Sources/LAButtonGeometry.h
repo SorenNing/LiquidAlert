@@ -10,7 +10,28 @@ static const double LAButtonSideInset = 14.0;
 static inline double LAButtonStackWidth(double cardWidth) {
     return cardWidth-2*LAButtonSideInset;
 }
-// The top edge is fixed. Size the card from its content, not the other way around.
+// Size in card space first, then center in the actual display coordinate space.
+static inline double LACenteredOrigin(double origin, double extent, double card) {
+    return origin+(extent-card)/2;
+}
+static inline int LANativeActionSlot(double center, double extent, unsigned count) {
+    if (!isfinite(center) || !isfinite(extent) || count<2 || count>8 ||
+        center<0 || extent<=0 || center>=extent) return -1;
+    double y=(center/extent)*count;
+    int slot=(int)y;
+    return fabs(y-slot-.5)<.3 ? slot : -1;
+}
+// If the native label is missing, only a single unoccupied slot is conclusive.
+static inline int LAConfirmedActionSlot(int observed, unsigned occupied, unsigned count) {
+    if (count<2 || count>8 || observed< -1 || observed>=(int)count || (occupied>>count)) return -1;
+    if (observed>=0) return (occupied & (1u<<observed)) ? -1 : observed;
+    for (unsigned i=0;i<count;i++) {
+        if (occupied & (1u<<i)) continue;
+        if (observed>=0) return -1;
+        observed=(int)i;
+    }
+    return observed;
+}
 typedef struct { double width, height, pitch, first, bottom; } LAActionStrip;
 static inline int LAResolveActionStrip(double cardWidth, double top, double extent,
                                         unsigned count, LAActionStrip *out) {
