@@ -208,6 +208,18 @@ def check_alert_lifecycle() -> None:
         assert required in mount, required
     assert mount.index("[host addSubview:pane]") < mount.index("root.hidden=YES")
     assert mount.index("[pane mountInputs:inputs]") < mount.index("root.hidden=YES")
+    gate = "if (!state.entryStarted && !state.entryClosed && config.springMotion)"
+    assert gate in mount and "moved && animated" not in mount
+    assert mount.index("root.hidden=YES") < mount.index("LAPlayAlertEntrance(pane.card.layer,NO)")
+    assert mount.index("state.entryStarted=YES") < mount.index("LAPlayAlertEntrance(pane.card.layer,NO)")
+    entry = section("static void LAPlayAlertEntrance(", "@implementation LAPane")
+    assert "UIAccessibilityIsReduceMotionEnabled()" in entry and "if (reduced) return;" in entry
+    assert "motion.additive=YES" in entry and "motion.duration=.40" in entry
+    assert "CATransform3DMakeScale(k,k,1)" in entry
+    assert 'addAnimation:fade forKey:@"la.entry.fade"' in entry
+    assert 'addAnimation:motion forKey:@"la.entry.motion"' in entry
+    appeared = section("static void LADidAppear(", "static void LADidLayout(")
+    assert appeared.index("LAApplyPresentation(") < appeared.index("state.entryClosed=YES;")
     for start, end, imp in (("LAWillAppear", "LADidAppear", "gWillAppear"),
                              ("LADidAppear", "LADidLayout", "gDidAppear"),
                              ("LADidLayout", "LAWillDisappear", "gDidLayout")):
@@ -291,6 +303,11 @@ def check_detail_and_home_removal() -> None:
     assert '"_setAttributedMessage:",&gSetPrivateAttributedMessage' in src
     assert 'return "unreadable-content";' in src
     assert "[source enumerateAttributesInRange:" in src and "if (!attributes[key])" in src
+    text = src.split("static NSAttributedString *LAStyledAlertText(", 1)[1].split("static NSString *LAHomeActionKey(", 1)[0]
+    assert "paragraph.alignment=NSTextAlignmentCenter;" in text
+    assert "if (!heading && [original isKindOfClass:NSParagraphStyle.class])" in text
+    assert "centered=[original mutableCopy]" in text and "centered.alignment=NSTextAlignmentCenter" in text
+    assert "centered.lineBreakMode=NSLineBreakByWordWrapping" in text
     assert "copy.bounds=original.bounds;" in src and "NSAttachmentAttributeName value:copy" in src
     order = src.split("static NSArray<UIAlertAction *> *LAHomeRemovalOrder(", 1)[1].split("// Keep the original UITextField", 1)[0]
     assert "return @[remove,delete,cancel];" in order
@@ -340,7 +357,7 @@ def check_native_routes() -> None:
     assert 'initWithFrame:glassFrame' in native
     assert '[map isDescendantOfView:next.backdrop]' in native
     assert '[next.backdrop isDescendantOfView:map]' in native
-    mount = native.split('static UIView *LALocationGlassMount(', 1)[1].split('static void LARestoreNativeParts(', 1)[0]
+    mount = native.split('static UIView *LALocationGlassMount(', 1)[1].split('static void LAClearNativeActionCapsules(', 1)[0]
     assert 'for (UIView *native in @[parts.header,parts.actions,map])' in mount
     assert 'CGFloat center=CGRectGetMidX(card);' in mount and 'LALocationGlassWidth(center,' in mount
     assert 'CGRectInset(card,-(width-CGRectGetWidth(card))/2,0)' in mount
@@ -350,6 +367,17 @@ def check_native_routes() -> None:
     assert '(!state.locationWidthLocked || state.locationUsesWideGlass)' in native
     assert 'if (attached && wideGlass) state.locationUsesWideGlass=YES;' in native
     assert 'LALocationFrame' not in src and 'LAScaleLocationGroup' not in src
+    capsules = native.split('static void LAClearNativeActionCapsules(', 1)[1].split('static void LAPlayNativeLocationEntrance(', 1)[0]
+    assert 'LAActionLabelsInSequence(sequence)' in capsules and '[used containsObject:label]' in capsules
+    assert 'insertSublayer:pill atIndex:0' in capsules and '[pill removeFromSuperlayer]' in capsules
+    assert 'LAButtonCapsuleFill(dark)' in capsules and 'button.backgroundColor=LAButtonCapsuleFill(dark)' in src
+    assert not re.search(r'UIVisualEffectView|setTitleColor|addTarget|sendActions', capsules)
+    assert 'LAUpdateNativeActionCapsules(alert,parts,config.capsuleButtons,dark)' in native
+    assert 'location-action-capsules-unmatched' in native
+    native_entry = native.split('static void LAPlayNativeLocationEntrance(', 1)[1].split('static void LARestoreNativeParts(', 1)[0]
+    assert 'state.entryStarted || state.entryClosed' in native_entry
+    assert 'carrier==window' in native_entry and 'isDescendantOfView:carrier' in native_entry
+    assert 'LAPlayAlertEntrance(parts.entryLayer,YES)' in native_entry
     assert not re.search(r'\.(bounds|center|transform|frame)\s*=(?!=)', mount)
     assert not re.search(r'(map|group|header|actions|backdrop)\.(bounds|center|transform|frame)\s*=(?!=)', native)
     assert 'CGAffineTransformMakeScale' not in native and '[map removeFromSuperview]' not in native

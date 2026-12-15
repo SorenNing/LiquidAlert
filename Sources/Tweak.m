@@ -68,8 +68,7 @@ static NSString *LAActionLabelTitle(UILabel *label) {
     return label.attributedText.string ?: label.text;
 }
 
-static NSDictionary<NSString *,UILabel *> *LANativeActionLabels(UIView *root) {
-    UIView *sequence=LAFindUniqueView(root,objc_getClass("_UIInterfaceActionRepresentationsSequenceView"));
+static NSDictionary<NSString *,UILabel *> *LAActionLabelsInSequence(UIView *sequence) {
     if (!sequence) return @{};
     NSMutableArray<UIView *> *pending=[NSMutableArray arrayWithObject:sequence];
     NSMutableDictionary<NSString *,UILabel *> *labels=[NSMutableDictionary new];
@@ -91,6 +90,10 @@ static NSDictionary<NSString *,UILabel *> *LANativeActionLabels(UIView *root) {
         [pending addObjectsFromArray:view.subviews];
     }
     return labels;
+}
+
+static NSDictionary<NSString *,UILabel *> *LANativeActionLabels(UIView *root) {
+    return LAActionLabelsInSequence(LAFindUniqueView(root,objc_getClass("_UIInterfaceActionRepresentationsSequenceView")));
 }
 
 static NSArray<UIAlertAction *> *LASystemActionOrder(NSArray<UIAlertAction *> *actions,
@@ -176,7 +179,7 @@ static NSAttributedString *LARoundTitleImages(NSAttributedString *title) {
 static NSAttributedString *LAStyledAlertText(NSAttributedString *rich, NSString *plain, BOOL heading, UIColor *ink) {
     NSMutableParagraphStyle *paragraph=[NSMutableParagraphStyle new];
     paragraph.lineBreakMode=NSLineBreakByWordWrapping;
-    paragraph.alignment=heading ? NSTextAlignmentCenter : NSTextAlignmentNatural;
+    paragraph.alignment=NSTextAlignmentCenter;
     if (!rich.length) paragraph.minimumLineHeight=paragraph.maximumLineHeight=heading ? 22 : 20;
     NSDictionary *defaults=@{NSFontAttributeName:[UIFont systemFontOfSize:heading ? 17 : 15
                                                         weight:heading ? UIFontWeightSemibold : UIFontWeightRegular],
@@ -189,6 +192,15 @@ static NSAttributedString *LAStyledAlertText(NSAttributedString *rich, NSString 
         (void)stop;
         for (NSAttributedStringKey key in defaults) {
             if (!attributes[key]) [styled addAttribute:key value:defaults[key] range:range];
+        }
+        // Rich messages may bring an explicit left alignment. Copy the style
+        // so spacing, indents, attachments and other attributes stay intact.
+        NSParagraphStyle *original=attributes[NSParagraphStyleAttributeName];
+        if (!heading && [original isKindOfClass:NSParagraphStyle.class]) {
+            NSMutableParagraphStyle *centered=[original mutableCopy];
+            centered.alignment=NSTextAlignmentCenter;
+            if (centered.lineBreakMode!=NSLineBreakByCharWrapping) centered.lineBreakMode=NSLineBreakByWordWrapping;
+            [styled addAttribute:NSParagraphStyleAttributeName value:centered range:range];
         }
     }];
     return styled;
@@ -295,7 +307,6 @@ static NSArray<LAFieldPlacement *> *LAInputPlacements(UIAlertController *alert, 
 @property(nonatomic,copy) NSArray<LAFieldPlacement *> *inputs;
 @property(nonatomic) CGRect keyboardScreenFrame;
 - (instancetype)initWithAlert:(UIAlertController *)alert config:(LAConfig)config frame:(CGRect)frame;
-- (void)enter;
 - (void)rebuildContent;
 - (void)setClosing:(BOOL)closing;
 - (BOOL)dispatchCancel;
@@ -308,6 +319,39 @@ static NSArray<LAFieldPlacement *> *LAInputPlacements(UIAlertController *alert, 
 static const CGFloat LACardWidth = 328.0;
 static const CGFloat LAButtonHeight = 50.0;
 static const CGFloat LAButtonSpacing = 10.0;
+static const CGFloat LAButtonSideInset = 14.0;
+
+// Identical to the existing Home Screen removal buttons, without a blur view.
+static UIColor *LAButtonCapsuleFill(BOOL dark) {
+    return [UIColor colorWithWhite:dark ? 1 : 23.0/255 alpha:0.10];
+}
+
+// Compositor-side from the first frame; independent of UIKit's animated flag.
+// A native carrier may already have an opacity transition, so never replace it.
+static void LAPlayAlertEntrance(CALayer *layer, BOOL native) {
+    BOOL reduced=UIAccessibilityIsReduceMotionEnabled();
+    if (!native) {
+        CABasicAnimation *fade=[CABasicAnimation animationWithKeyPath:@"opacity"];
+        fade.fromValue=@0; fade.toValue=@1; fade.duration=reduced ? .16 : .21;
+        fade.timingFunction=[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+        [layer addAnimation:fade forKey:@"la.entry.fade"];
+    }
+    if (reduced) return;
+    CAKeyframeAnimation *motion=[CAKeyframeAnimation animationWithKeyPath:@"transform"];
+    const CGFloat progress[]={.90,1.025,.993,1.0};
+    NSMutableArray<NSValue *> *values=[NSMutableArray array];
+    for (NSUInteger i=0;i<sizeof(progress)/sizeof(progress[0]);i++) {
+        CGFloat k=progress[i];
+        [values addObject:[NSValue valueWithCATransform3D:CATransform3DMakeScale(k,k,1)]];
+    }
+    motion.additive=YES;
+    motion.values=values;
+    motion.duration=.40;
+    motion.keyTimes=@[@0,@.55,@.80,@1];
+    CAMediaTimingFunction *ease=[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    motion.timingFunctions=@[ease,ease,ease];
+    [layer addAnimation:motion forKey:@"la.entry.motion"];
+}
 
 @implementation LAPane
 - (instancetype)initWithAlert:(UIAlertController *)alert config:(LAConfig)config frame:(CGRect)frame {
@@ -327,6 +371,8 @@ static const CGFloat LAButtonSpacing = 10.0;
     _heading=[UILabel new];
     _heading.accessibilityTraits=UIAccessibilityTraitHeader;
     _body=[UILabel new];
+    _body.textAlignment=NSTextAlignmentCenter;
+    _body.lineBreakMode=NSLineBreakByWordWrapping;
     [_scroll addSubview:_heading];
     [_scroll addSubview:_body];
     _fieldStack=[[UIStackView alloc] initWithFrame:CGRectZero];
@@ -380,7 +426,7 @@ static const CGFloat LAButtonSpacing = 10.0;
         button.titleLabel.font=[UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
         button.titleLabel.lineBreakMode=NSLineBreakByTruncatingTail;
         [button setTitle:action.title forState:UIControlStateNormal];
-        button.backgroundColor=[ink colorWithAlphaComponent:0.10];
+        button.backgroundColor=LAButtonCapsuleFill(dark);
         UILabel *native=[duplicates containsObject:action.title] ? nil : labels[action.title];
         [button setTitleColor:LASystemActionTextColor(action,native,root,action==desktopDelete) forState:UIControlStateNormal];
         button.layer.cornerRadius=LAButtonHeight/2;
@@ -487,7 +533,7 @@ static const CGFloat LAButtonSpacing = 10.0;
     }
     CGSize size=safe.size;
     CGFloat w=MIN(LACardWidth,MAX(1,size.width-32));
-    CGFloat bodyWidth=MAX(1,w-44), buttonWidth=MAX(1,w-28);
+    CGFloat bodyWidth=MAX(1,w-44), buttonWidth=MAX(1,w-2*LAButtonSideInset);
     CGFloat y=23;
     for (UILabel *label in @[self.heading,self.body]) {
         if (!label.attributedText.length) continue;
@@ -523,7 +569,7 @@ static const CGFloat LAButtonSpacing = 10.0;
         }
         BOOL rtl=self.effectiveUserInterfaceLayoutDirection==UIUserInterfaceLayoutDirectionRightToLeft;
         for (NSUInteger i=0;i<count;i++) {
-            CGFloat x=14, width=buttonWidth, row=y;
+            CGFloat x=LAButtonSideInset, width=buttonWidth, row=y;
             if (horizontal) {
                 x+=i==0 ? 0 : leading+LAButtonSpacing;
                 width=i==0 ? leading : available-leading;
@@ -560,21 +606,6 @@ static const CGFloat LAButtonSpacing = 10.0;
             [saved.chrome applyToView:saved.capsule body:body radius:radius dark:dark config:self.config];
         }
     }
-}
-
-- (void)enter {
-    if (!self.config.springMotion) return;
-    CABasicAnimation *fade=[CABasicAnimation animationWithKeyPath:@"opacity"];
-    fade.fromValue=@0; fade.toValue=@1; fade.duration=0.20;
-    fade.timingFunction=[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-    [self.card.layer addAnimation:fade forKey:@"la.fade"];
-    if (UIAccessibilityIsReduceMotionEnabled()) return;
-    CAKeyframeAnimation *motion=[CAKeyframeAnimation animationWithKeyPath:@"transform.scale"];
-    const double points[]={0,.094,.303,.54,.752,.914,1.02,1.076,1.094,1.089,1.07,1.048,1.027,1.011,1,.993,.991,.991,.993,.995,1};
-    NSMutableArray *values=[NSMutableArray new];
-    for (NSUInteger i=0;i<sizeof(points)/sizeof(points[0]);i++) [values addObject:@(0.92+0.08*points[i])];
-    motion.values=values; motion.duration=0.60;
-    [self.card.layer addAnimation:motion forKey:@"la.scale"];
 }
 
 - (void)setClosing:(BOOL)closing {
@@ -741,6 +772,8 @@ static void LAUpdateNativeCard(UIAlertController *alert, LAConfig config, BOOL p
 // One state per presentation; queued updates cannot change a later presentation.
 @interface LAPresentation : NSObject
 @property(nonatomic) BOOL active;
+@property(nonatomic) BOOL entryStarted;
+@property(nonatomic) BOOL entryClosed;
 @property(nonatomic) BOOL closing;
 @property(nonatomic) BOOL updating;
 @property(nonatomic) BOOL queued;
@@ -796,6 +829,8 @@ static CGFloat LAHorizontalProjection(UIView *view, UIWindow *window) {
 @property(nonatomic,strong) UIVisualEffectView *glass;
 @property(nonatomic,strong) LAGlassPlatterFill *fill;
 @property(nonatomic,strong) LAGlassPlatterChrome *chrome;
+@property(nonatomic,copy) NSArray<CALayer *> *actionCapsules;
+@property(nonatomic,weak) CALayer *entryLayer;
 @property(nonatomic,weak) UIView *mapViewport;
 @property(nonatomic) BOOL mapRounded;
 @property(nonatomic) BOOL mapWasClipped;
@@ -943,6 +978,101 @@ static UIView *LALocationGlassMount(UIView *root, LANativeParts *parts, UIView *
     return nil;
 }
 
+// Draw behind known native action titles, not over them. Each pill stays inside
+// its original row; it must not suggest a touch target outside the native UI.
+static void LAClearNativeActionCapsules(LANativeParts *parts) {
+    for (CALayer *pill in parts.actionCapsules) [pill removeFromSuperlayer];
+    parts.actionCapsules=nil;
+}
+
+static NSArray<NSValue *> *LANativeCapsuleFrames(UIAlertController *alert, UIView *sequence) {
+    NSArray<UIAlertAction *> *actions=alert.actions;
+    CGRect bounds=sequence.bounds;
+    if (actions.count<1 || actions.count>8 || !sequence.window || !LALocationRectUsable(bounds) ||
+        CGRectGetWidth(bounds)<80) return nil;
+    NSDictionary<NSString *,UILabel *> *labels=LAActionLabelsInSequence(sequence);
+    NSMutableArray<NSValue *> *rects=[NSMutableArray arrayWithCapacity:actions.count];
+    NSMutableSet<UILabel *> *used=[NSMutableSet setWithCapacity:actions.count];
+    for (UIAlertAction *action in actions) {
+        UILabel *label=action.title.length ? labels[action.title] : nil;
+        if (!label || label.window!=sequence.window || [used containsObject:label]) return nil;
+        CGRect rect=[label convertRect:label.bounds toView:sequence];
+        if (!LALocationRectUsable(rect) || !CGRectContainsRect(CGRectInset(bounds,-1,-1),rect)) return nil;
+        [used addObject:label];
+        [rects addObject:[NSValue valueWithCGRect:rect]];
+    }
+    [rects sortUsingComparator:^NSComparisonResult(NSValue *a, NSValue *b) {
+        CGFloat ay=CGRectGetMidY(a.CGRectValue), by=CGRectGetMidY(b.CGRectValue);
+        return ay<by ? NSOrderedAscending : (ay>by ? NSOrderedDescending : NSOrderedSame);
+    }];
+    NSMutableArray<NSValue *> *frames=[NSMutableArray arrayWithCapacity:rects.count];
+    for (NSUInteger i=0;i<rects.count;i++) {
+        CGRect label=rects[i].CGRectValue;
+        CGFloat y=CGRectGetMidY(label);
+        if (fabs(CGRectGetMidX(label)-CGRectGetMidX(bounds))>6) return nil;
+        CGFloat top=i ? (CGRectGetMidY(rects[i-1].CGRectValue)+y)/2 : CGRectGetMinY(bounds);
+        CGFloat bottom=i+1<rects.count ? (y+CGRectGetMidY(rects[i+1].CGRectValue))/2 : CGRectGetMaxY(bounds);
+        CGFloat height=MIN(LAButtonHeight,2*MIN(y-top,bottom-y)-LAButtonSpacing);
+        if (height<22) return nil; // also rejects horizontal/ambiguous rows
+        CGFloat inset=MIN(LAButtonSideInset,CGRectGetWidth(bounds)*.08);
+        CGRect frame=CGRectMake(CGRectGetMinX(bounds)+inset,y-height/2,CGRectGetWidth(bounds)-2*inset,height);
+        [frames addObject:[NSValue valueWithCGRect:frame]];
+    }
+    return frames;
+}
+
+static BOOL LAUpdateNativeActionCapsules(UIAlertController *alert, LANativeParts *parts, BOOL enabled, BOOL dark) {
+    UIView *sequence=parts.actions;
+    NSArray<NSValue *> *frames=enabled ? LANativeCapsuleFrames(alert,sequence) : nil;
+    if (!frames.count) { LAClearNativeActionCapsules(parts); return NO; }
+    if (parts.actionCapsules.count!=frames.count) {
+        LAClearNativeActionCapsules(parts);
+        NSMutableArray<CALayer *> *pills=[NSMutableArray arrayWithCapacity:frames.count];
+        for (NSUInteger i=0;i<frames.count;i++) {
+            [pills addObject:[CALayer layer]];
+        }
+        parts.actionCapsules=pills;
+    }
+    UIColor *fill=LAButtonCapsuleFill(dark);
+    for (NSUInteger i=0;i<frames.count;i++) {
+        CALayer *pill=parts.actionCapsules[i];
+        CGRect frame=frames[i].CGRectValue;
+        if (!CGRectEqualToRect(pill.frame,frame)) pill.frame=frame;
+        CGFloat radius=CGRectGetHeight(frame)/2;
+        if (pill.cornerRadius!=radius) pill.cornerRadius=radius;
+        if (!pill.backgroundColor || !CGColorEqualToColor(pill.backgroundColor,fill.CGColor)) pill.backgroundColor=fill.CGColor;
+        // Keep the entire native action UI (including press feedback) above.
+        if (pill.superlayer!=sequence.layer) [sequence.layer insertSublayer:pill atIndex:0];
+    }
+    return YES;
+}
+
+// Move glass and native content together only when they share an isolated
+// card-sized carrier. Never animate the window, dimmer, or remote map alone.
+static void LAPlayNativeLocationEntrance(LANativeParts *parts, LAPresentation *state, LAConfig config) {
+    if (!state || state.entryStarted || state.entryClosed || !config.springMotion || UIAccessibilityIsReduceMotionEnabled()) return;
+    UIView *group=parts.group;
+    UIView *glass=parts.decoration;
+    UIWindow *window=group.window;
+    CGRect card=LACardRectInWindow(parts.backdrop,window);
+    if (!LALocationRectUsable(card)) return;
+    UIView *carrier=group;
+    if (![glass isDescendantOfView:carrier]) carrier=group.superview;
+    if (!carrier || carrier==window || ![glass isDescendantOfView:carrier]) return;
+    CGRect rect=LACardRectInWindow(carrier,window);
+    if (!LALocationRectUsable(rect) || CGRectGetHeight(rect)>CGRectGetHeight(card)+16 ||
+        CGRectGetWidth(rect)>CGRectGetWidth(card)+64 || fabs(CGRectGetMidX(rect)-CGRectGetMidX(card))>4 ||
+        fabs(CGRectGetMidY(rect)-CGRectGetMidY(card))>4) return;
+    if (carrier!=group) {
+        for (UIView *subview in carrier.subviews) {
+            if (subview!=group && subview!=glass && !subview.hidden && subview.alpha>.01) return;
+        }
+    }
+    state.entryStarted=YES;
+    parts.entryLayer=carrier.layer;
+    LAPlayAlertEntrance(parts.entryLayer,YES);
+}
+
 static void LARestoreNativeParts(UIAlertController *alert) {
     LANativeParts *parts=objc_getAssociatedObject(alert,&kNativeParts);
     if (!parts) return;
@@ -956,6 +1086,8 @@ static void LARestoreNativeParts(UIAlertController *alert) {
             map.layer.cornerCurve=parts.originalMapCurve;
         if (map.clipsToBounds) map.clipsToBounds=parts.mapWasClipped;
     }
+    [parts.entryLayer removeAnimationForKey:@"la.entry.motion"];
+    LAClearNativeActionCapsules(parts);
     if (parts.backdrop.hidden) parts.backdrop.hidden=parts.backdropWasHidden;
     [parts.chrome detach];
     [parts.decoration removeFromSuperview];
@@ -1050,6 +1182,13 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
     BOOL attached=parts.decoration.superview==parent && parts.decoration.window==backdrop.window;
     if (attached && !backdrop.hidden) backdrop.hidden=YES;
     if (attached && wideGlass) state.locationUsesWideGlass=YES;
+    if (attached && map) {
+        BOOL capsules=LAUpdateNativeActionCapsules(alert,parts,config.capsuleButtons,dark);
+        if (layoutReason && config.capsuleButtons) {
+            if (!capsules && wideGlass) *layoutReason="location-action-capsules-unmatched";
+            if (capsules && wideGlass) *layoutReason="location-glass-centered-capsules";
+        }
+    }
     if (attached && map && !parts.mapRounded) {
         CGFloat mapRadius=MIN(16,MIN(map.bounds.size.width,map.bounds.size.height)/2);
         parts.appliedMapRadius=mapRadius;
@@ -1058,6 +1197,7 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
         if (![map.layer.cornerCurve isEqualToString:kCACornerCurveContinuous]) map.layer.cornerCurve=kCACornerCurveContinuous;
         if (!map.clipsToBounds) map.clipsToBounds=YES;
     }
+    if (attached && map) LAPlayNativeLocationEntrance(parts,state,config);
     [CATransaction commit];
     if (!attached) {
         if (failure) *failure="location-decoration-unattached";
@@ -1274,7 +1414,7 @@ static void LAUseNativeRoute(UIAlertController *alert, LAPresentation *state, LA
     LATraceRoute(state,alert,config,materialOnly ? "material-only" : "stock",reason,backdropClass);
 }
 
-static LAPane *LAApplyPresentation(UIAlertController *alert, BOOL animated, BOOL rebuild) {
+static LAPane *LAApplyPresentation(UIAlertController *alert, BOOL rebuild) {
     LAPresentation *state=objc_getAssociatedObject(alert,&kPresentation);
     if (!state.active || state.closing || state.updating || alert.isBeingDismissed) return nil;
     LAPane *shown=objc_getAssociatedObject(alert,&kPane);
@@ -1365,7 +1505,10 @@ static LAPane *LAApplyPresentation(UIAlertController *alert, BOOL animated, BOOL
         pane.suppressed=YES;
         if (host.subviews.lastObject!=pane) [host bringSubviewToFront:pane];
         if (moved || rebuild || inputs.count) [pane setNeedsLayout];
-        if (moved && animated) [pane enter];
+        if (!state.entryStarted && !state.entryClosed && config.springMotion) {
+            state.entryStarted=YES;
+            LAPlayAlertEntrance(pane.card.layer,NO);
+        }
         LATraceRoute(state,alert,config,"overlay",pane.homeRemovalOrder ? "home-removal-order" : "mounted",NULL);
         return pane;
     } @finally { state.updating=NO; }
@@ -1381,7 +1524,7 @@ static void LAQueueRefresh(UIAlertController *alert) {
         UIAlertController *current=weakAlert;
         state.queued=NO;
         if (!current || objc_getAssociatedObject(current,&kPresentation)!=state || !state.active || state.closing) return;
-        LAApplyPresentation(current,NO,YES);
+        LAApplyPresentation(current,YES);
     });
 }
 
@@ -1400,7 +1543,7 @@ static void LADidLoad(UIAlertController *alert, SEL sel) {
     LAPresentation *state=LAEnsurePresentation(alert);
     // A controller can load its view long before it is presented.
     if (!state.active && !state.closing && alert.isBeingPresented) state.active=YES;
-    if (state.active) LAApplyPresentation(alert,alert.isBeingPresented,NO);
+    if (state.active) LAApplyPresentation(alert,NO);
 }
 
 static void LAWillAppear(UIAlertController *alert, SEL sel, BOOL animated) {
@@ -1417,7 +1560,7 @@ static void LAWillAppear(UIAlertController *alert, SEL sel, BOOL animated) {
     LAPane *pane=objc_getAssociatedObject(alert,&kPane);
     pane.alpha=1;
     pane.closing=NO;
-    LAApplyPresentation(alert,animated,YES);
+    LAApplyPresentation(alert,YES);
 }
 
 static void LADidAppear(UIAlertController *alert, SEL sel, BOOL animated) {
@@ -1426,7 +1569,8 @@ static void LADidAppear(UIAlertController *alert, SEL sel, BOOL animated) {
     LAPresentation *state=LAEnsurePresentation(alert);
     state.locationWidthLocked=YES;
     if (!state.closing && alert.viewIfLoaded.window) state.active=YES;
-    LAPane *pane=LAApplyPresentation(alert,animated,YES);
+    LAPane *pane=LAApplyPresentation(alert,YES);
+    state.entryClosed=YES;
     UITextField *first=alert.textFields.firstObject;
     if (pane.window && first && !first.isFirstResponder && [first isDescendantOfView:pane]) [first becomeFirstResponder];
 }
@@ -1435,7 +1579,7 @@ static void LADidLayout(UIAlertController *alert, SEL sel) {
     ((void(*)(id,SEL))gDidLayout)(alert,sel);
     if (!NSThread.isMainThread) return;
     LAPresentation *state=objc_getAssociatedObject(alert,&kPresentation);
-    if (state.active) LAApplyPresentation(alert,NO,NO);
+    if (state.active) LAApplyPresentation(alert,NO);
 }
 
 static void LAWillDisappear(UIAlertController *alert, SEL sel, BOOL animated) {
