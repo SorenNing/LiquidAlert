@@ -856,7 +856,6 @@ static CGFloat LAHorizontalProjection(UIView *view, UIWindow *window) {
 @property(nonatomic) LAMapSpan appliedMapSpan;
 @property(nonatomic,strong) NSHashTable<UIView *> *mapClips;
 @property(nonatomic,strong) NSMutableArray<LAMapResize *> *mapEdits;
-@property(nonatomic) BOOL mapChecksStarted;
 @property(nonatomic) BOOL mapRounded;
 @property(nonatomic) BOOL mapWasClipped;
 @property(nonatomic) CGFloat originalMapRadius;
@@ -1499,109 +1498,6 @@ static BOOL LAAlignLocationMap(UIView *root, LANativeParts *parts, const char **
     return LAResizeMapSurfaces(parts,reason);
 }
 
-static void LARecordDesktopRoute(NSString *line);
-
-// Diagnostic only. The matcher can reject an entire branch before reaching a
-// remote surface. Observe that branch independently, including layer-only hosts.
-// Node 0 is the map viewport. No siblings of the viewport, text or coordinates.
-static void LARecordMapTree(UIView *host, unsigned long traceID, long ms) {
-    if (!host.window) return;
-    LARecordDesktopRoute([NSString stringWithFormat:@"id=%lu map-host=%ldms 0=v:%.64s@%.1f l:%.64s@%.1f",
-        traceID,ms,object_getClassName(host),CGRectGetWidth(host.bounds),
-        object_getClassName(host.layer),CGRectGetWidth(host.layer.bounds)]);
-
-    enum { maxNodes=32, maxLines=4 };
-    NSMutableArray *nodes=[NSMutableArray arrayWithObject:host];
-    unsigned parent[maxNodes]={0};
-    NSString *prefix=[NSString stringWithFormat:@"id=%lu map-tree=%ldms",traceID,ms];
-    NSMutableString *line=[prefix mutableCopy];
-    NSUInteger lines=0;
-    BOOL limited=NO;
-    Class local=objc_getClass("MKMapView");
-    for (NSUInteger i=0;i<nodes.count;i++) {
-        id node=nodes[i];
-        UIView *view=[node isKindOfClass:UIView.class] ? node : nil;
-        CALayer *layer=view ? view.layer : node;
-        if (i) {
-            NSString *entry=view ? [NSString stringWithFormat:@" %lu<%u v:%.64s@%.1f l:%.64s@%.1f",
-                (unsigned long)i,parent[i],object_getClassName(view),CGRectGetWidth(view.bounds),
-                object_getClassName(layer),CGRectGetWidth(layer.bounds)] :
-                [NSString stringWithFormat:@" %lu<%u l:%.64s@%.1f",(unsigned long)i,parent[i],
-                 object_getClassName(layer),CGRectGetWidth(layer.bounds)];
-            if ([line lengthOfBytesUsingEncoding:NSUTF8StringEncoding]+[entry lengthOfBytesUsingEncoding:NSUTF8StringEncoding]>248) {
-                if (lines+1>=maxLines) { limited=YES; break; }
-                LARecordDesktopRoute([line copy]);
-                lines++;
-                line=[prefix mutableCopy];
-            }
-            [line appendString:entry];
-        }
-        // Stop at controls, content and tile boundaries. Never inspect delegates.
-        if ([view isKindOfClass:UIControl.class] || [view isKindOfClass:UILabel.class] ||
-            [view isKindOfClass:UIImageView.class] || (local && [view isKindOfClass:local])) continue;
-        if (nodes.count==maxNodes) {
-            if (view.subviews.count || layer.sublayers.count) limited=YES;
-            continue;
-        }
-        // Enqueue views once, then only sublayers without a matching child view.
-        NSArray<UIView *> *children=view.subviews;
-        for (UIView *child in children) {
-            if (nodes.count==maxNodes) { limited=YES; break; }
-            parent[nodes.count]=(unsigned)i;
-            [nodes addObject:child];
-        }
-        for (CALayer *sub in layer.sublayers) {
-            if (nodes.count==maxNodes) { limited=YES; break; }
-            BOOL backing=NO;
-            for (UIView *child in children) if (child.layer==sub) { backing=YES; break; }
-            if (backing) continue;
-            parent[nodes.count]=(unsigned)i;
-            [nodes addObject:sub];
-        }
-    }
-    if (limited) [line appendString:@" +"];
-    if (nodes.count==1) [line appendString:@" empty"];
-    LARecordDesktopRoute([line copy]);
-}
-
-// A remote view can attach after the alert has finished laying out. Limit
-// follow-ups to this presentation and never rebuild the alert or its rows.
-static void LACheckMapAfterLayout(UIAlertController *alert, LANativeParts *parts, LAPresentation *state) {
-    if (parts.mapChecksStarted || !state.locationWidthLocked) return;
-    parts.mapChecksStarted=YES;
-    __weak UIAlertController *weakAlert=alert;
-    __weak LANativeParts *weakParts=parts;
-    for (NSNumber *delay in @[@40,@250,@850]) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,delay.longLongValue*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
-            UIAlertController *current=weakAlert;
-            LANativeParts *active=weakParts;
-            if (!current || !active || state.closing || !state.active || state.updating || current.isBeingDismissed ||
-                objc_getAssociatedObject(current,&kPresentation)!=state || objc_getAssociatedObject(current,&kNativeParts)!=active ||
-                !active.mapChecksStarted || !active.mapViewport.window || !active.actionCapsules.count ||
-                ![active.mapViewport isDescendantOfView:current.viewIfLoaded]) return;
-            LAConfig config=LAGetConfig();
-            if (!config.enabled || !config.capsuleButtons) return;
-            const char *why=NULL;
-            state.updating=YES;
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-            @try {
-                CGFloat before=CGRectGetWidth(active.mapViewport.bounds);
-                if (!LAAlignLocationMap(current.viewIfLoaded,active,&why)) LARestoreLocationMapWidth(active);
-                if (gDesktop && config.desktopDiagnostics && why) {
-                    LARecordDesktopRoute([NSString stringWithFormat:@"id=%lu map-check=%ldms reason=%s host=%.1f->%.1f edits=%lu",
-                        state.traceID,(long)delay.integerValue,why,before,CGRectGetWidth(active.mapViewport.bounds),
-                        (unsigned long)active.mapEdits.count]);
-                    LARecordMapTree(active.mapViewport,state.traceID,(long)delay.integerValue);
-                }
-            } @finally {
-                [CATransaction commit];
-                state.updating=NO;
-            }
-        });
-    }
-}
-
 // Move glass and native content together only when they share an isolated
 // card-sized carrier. Never animate the window, dimmer, or remote map alone.
 static void LAPlayNativeLocationEntrance(LANativeParts *parts, LAPresentation *state, LAConfig config) {
@@ -1768,7 +1664,6 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
         const char *mapReason=NULL;
         if (!extended || !wideGlass || !LAAlignLocationMap(alert.viewIfLoaded,parts,&mapReason))
             LARestoreLocationMapWidth(parts);
-        if (extended && wideGlass) LACheckMapAfterLayout(alert,parts,state);
         if (mapReason && layoutReason) *layoutReason=mapReason;
     }
     if (attached && map) LAPlayNativeLocationEntrance(parts,state,config);

@@ -1,6 +1,6 @@
-# LiquidAlert 0.2.24
+# LiquidAlert 0.2.25
 
-**0.2.24 是定位地图诊断版，不改变 0.2.23 的布局。** 开启「桌面弹窗路径诊断」后，在原有 40、250、850 ms 的 `map-check` 后记录 SpringBoard 可见的地图宿主 `map-host` 和子层 `map-tree`。`0` 是宿主，`2<1` 表示节点 2 的父节点是 1；`v:` 是视图，`l:` 是图层，`@` 后为宽度（pt）。`empty` 表示没有可列出的下层，`+` 表示截断。只记录类名、宽度和层级关系，不读定位坐标或弹窗内容。不能据此直接推断扩展进程中的地图像素宽度。
+定位地图只随弹窗原有的呈现和布局回调处理。移除三次延时重试、地图层级诊断及对应的日志写入。原有桌面路径诊断仍默认关闭。
 
 为符合条件的 UIKit 原生弹窗和 iPhone 操作菜单提供液态玻璃外观。0.2.7 增加独立光影滑块与输入框胶囊；外观仍用 LiquidAlert 的 GlassPlatter，不依赖 Metal，也不截取窗口或屏幕。0.2.9 补齐详情弹窗实际用到的富文本接口，兼容两种桌面移除弹窗形式，并细化定位外观诊断。0.2.10 移除定位专用独立背景对原生模糊类型的限制，仍校验地图与底托层级，不更改授权交互。
 
@@ -18,7 +18,7 @@
 
 安装测试包后，在 iPhone 的 LiquidAlert 设置打开「桌面弹窗路径诊断」，复现定位授权弹窗，再回设置点「查看桌面弹窗诊断」→「复制结果」。也可复现桌面「移除 App」，**只点取消，不必删除 App**。仅在开启诊断时保留本地最近 24 条路径事件，不记录弹窗正文、授权选择或位置，不自动上传。`hooks-ready` 表示桌面钩子已安装；若复现后没有新条目，不代表弹窗已匹配。仍可选用 macOS「控制台」过滤子系统 `com.ning.liquidalert` 和类别 `desktop-route`。同一个 `id` 下：
 
-- `overlay`：挂上完整玻璃面板；`native-glass`：接入可逆原生底托。定位分支的 `reason=location-glass-centered` 指玻璃底托沿原生内容中线扩宽；`location-map-remote-frame` 和 `location-map-local-frame` 分别表示远程地图承载视图或本地地图视图的横向尺寸已复核，不代表已验证远程画面；`location-map-surface-*` 表示内层缺失、尺寸不兼容或被重置，`map-check` 记录加载后有限次的地图尺寸复核，`location-map-width-geometry`、`location-map-width-clipped`、`location-map-width-reset` 分别表示几何不匹配、裁切限制或系统重置，仅恢复地图原宽；`location-centered-denial` 表示整卡居中且已绘制红色拒绝标题，`location-action-extended` 表示已对齐操作区和延长后的卡片，`location-action-area-pending` 表示操作区尺寸尚未就绪；`location-width-*` 区分时机、几何、原生内容对齐和裁切条件。
+- `overlay`：挂上完整玻璃面板；`native-glass`：接入可逆原生底托。定位分支的 `reason=location-glass-centered` 指玻璃底托沿原生内容中线扩宽；`location-map-remote-frame` 和 `location-map-local-frame` 分别表示远程地图承载视图或本地地图视图的横向尺寸已复核，不代表已验证远程画面；`location-map-surface-*` 表示内层缺失、尺寸不兼容或被重置；`location-map-width-geometry`、`location-map-width-clipped`、`location-map-width-reset` 分别表示几何不匹配、裁切限制或系统重置，仅恢复地图原宽；`location-centered-denial` 表示整卡居中且已绘制红色拒绝标题，`location-action-extended` 表示已对齐操作区和延长后的卡片，`location-action-area-pending` 表示操作区尺寸尚未就绪；`location-width-*` 区分时机、几何、原生内容对齐和裁切条件。
 - `stock`：仍走系统界面，`reason` 说明通用面板为何未接入；若只有 `hooks-ready`，可能该弹窗未经过已挂接的 UIKit 回调。
 - `overlay` + `reason=home-removal-order`：已匹配桌面三按钮顺序。定位授权若记录 `stock` + `reason=location-*`，原因会区分地图宿主、原生部件、底托层级/交互/几何、地图几何或挂载检查。`backdrop` 只记录检测到的系统背景类名。无法安全适配仍保留原生。
 - `restored`：已执行退场清理；仍须观察是否有双弹窗、闪屏或触控异常。日志不记录标题、正文、输入内容或按钮文字，测完可关掉诊断。
