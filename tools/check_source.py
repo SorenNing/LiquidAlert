@@ -341,15 +341,17 @@ def check_native_routes() -> None:
     assert '[map isDescendantOfView:next.backdrop]' in native
     assert '[next.backdrop isDescendantOfView:map]' in native
     width = src.split("@interface LALocationFrame", 1)[1].split("// Keep UIKit's headers", 1)[0]
-    assert 'frame.size.width=saved.originalFrame.size.width;' in width
-    assert 'CGAffineTransformIsIdentity(view.transform)' in width
+    assert 'bounds.size.width=saved.width;' in width
+    assert 'fabs(sx-sy)<.01' in width and 'view.transform=' not in width
     assert 'MIN(LACardWidth,CGRectGetWidth(safe)-32)' in native
     assert 'LAScaleLocationGroup' not in src and 'location-width-scaled' not in src
     assert 'CGAffineTransformMakeScale' not in width + native
-    assert 'frame.size.width=saved.originalFrame.size.width+delta;' in native
+    assert 'CGFloat newWidth=span/LAHorizontalProjection(view,window);' in native
+    assert 'view.bounds=bounds;' in native and 'view.center=center;' in native
     assert 'for (UIView *region in @[header,actions,backdrop,map])' in native
     assert 'LARestoreLocationWidth(parts.widthEdit)' in native
-    assert 'if (!state.locationWidthLocked)' in native and 'location-width-reflow' in native
+    assert 'if (!widthEdit && !state.locationWidthLocked)' in native and 'location-width-reflow' in native
+    assert 'location-width-carrier' in native and 'location-width-validation' in native
     did_appear = src.split('static void LADidAppear(',1)[1].split('static void LADidLayout(',1)[0]
     assert did_appear.index('state.locationWidthLocked=YES;') < did_appear.index('LAApplyPresentation(')
     assert 'animateAlongsideTransition' not in did_appear
