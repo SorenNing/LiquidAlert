@@ -310,7 +310,7 @@ def check_native_routes() -> None:
     assert route.index("LACommonBlockReason(") < route.index("LAOverlayBlockReason(")
     excluded = route.split("if (excluded) {", 1)[1].split("const char *blocked=", 1)[0]
     assert 'strcmp(excluded,"location-native")==0' in excluded
-    assert "LAApplyNativeParts(alert,config,map,&failure,config.desktopDiagnostics ? &backdropClass : NULL)" in excluded
+    assert "LAApplyNativeParts(alert,config,map,&failure,config.desktopDiagnostics ? &backdropClass : NULL,&layoutReason)" in excluded
     assert 'excluded=failure;' in excluded
     for reason in ('location-host-unmatched', 'location-group-unmatched', 'location-header-unmatched',
                    'location-backdrop-hierarchy', 'location-backdrop-interactive', 'location-backdrop-transform',
@@ -328,6 +328,17 @@ def check_native_routes() -> None:
     assert 'initWithFrame:next.backdropFrame' in native
     assert '[map isDescendantOfView:next.backdrop]' in native
     assert '[next.backdrop isDescendantOfView:map]' in native
+    width = src.split("@interface LALocationWidthEdit", 1)[1].split("// Keep UIKit's headers", 1)[0]
+    assert 'c.firstAttribute==NSLayoutAttributeWidth' in width
+    assert 'constraint.constant==edit.applied' in width
+    assert 'CGAffineTransformEqualToTransform(owner.transform,edit.appliedTransform)' in width
+    assert 'MIN(LACardWidth,CGRectGetWidth(safe)-32)' in native
+    assert 'CGAffineTransformMakeScale(scale,1.0)' in native
+    assert 'LALocationWidthMatches(layout,map,window,target)' in native
+    assert 'LARestoreLocationWidth(parts.widthEdit)' in native
+    assert 'state.appeared && !alert.transitionCoordinator' in native
+    assert 'location-width-reflow' in native and 'location-width-scaled' in native
+    assert 'LATraceRoute(state,alert,config,"native-glass",layoutReason,backdropClass)' in excluded
     assert 'backdrop=%{public}s' in src
     assert "return nil;" in excluded and "root.hidden=YES" not in excluded
     assert native.index("map.window!=next.group.window") < native.index("[map convertRect:")
