@@ -426,6 +426,17 @@ def check_native_routes() -> None:
     assert 'v.maskView || v.layer.mask' in align and 'CATransform3DIsIdentity(map.layer.transform)' in align
     assert 'LAUpdateMapClips(parts,nil);' in native and 'LASetMapSpan(map,parts.originalMapSpan);' in native
     assert native.count('LARestoreLocationMapWidth(parts);')==2
+    surfaces = native.split('static UIView *LAMapSurface(',1)[1].split('static BOOL LAAlignLocationMap(',1)[0]
+    assert 'objc_getClass("_UIRemoteView")' in surfaces and 'objc_getClass("MKMapView")' in surfaces
+    assert 'LAResolveMapSurface(' in surfaces and 'LASetMapSpan(v,target);' in surfaces
+    assert 'UIControl.class' in surfaces and 'UIImageView.class' in surfaces and 'v.layer.mask' in surfaces
+    assert 'LAMapHorizontalSpan(final)' in surfaces and 'LARestoreMapSurfaces(parts);' in surfaces
+    assert align.index('!LAMapSurface(map,&kind)') < align.index('LASetMapSpan(map,wanted)')
+    assert 'return LAResizeMapSurfaces(parts,reason);' in align and 'location-map-width-aligned' not in native
+    follow_up = align.split('static void LACheckMapAfterLayout(',1)[1]
+    assert 'state.closing' in follow_up and 'objc_getAssociatedObject(current,&kNativeParts)!=active' in follow_up
+    assert 'LACheckMapAfterLayout(alert,parts,state);' in native
+    assert not re.search(r'LAApplyPresentation|LAUpdateNativeAction|LAUpdateLocationDenial|LAExtendLocationBottom|LACenterLocationCard|setTitleColor|addSubview|\.transform\s*=', surfaces+follow_up)
     assert not re.search(r'addSubview|addTarget|sendActions|addGestureRecognizer|\.transform\s*=', align)
     assert 'CGAffineTransformMakeScale' not in native and '[map removeFromSuperview]' not in native
     cc = shutil.which('cc') or shutil.which('clang')

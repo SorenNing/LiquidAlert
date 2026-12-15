@@ -32,6 +32,26 @@ int main(void) {
     assert(near(result.x+result.width-native.x-native.width,15));
     assert(near(result.x,14) && near(width-result.width-result.x,14));
     assert(!LAMapSpanEqual(result,native));
+    // A correct outer span does not mean the remote view grew with it.
+    LAMapSpan inner, wide={0,300};
+    for (int shift=-10;shift<=10;shift++) for (int delta=-10;delta<=30;delta++) {
+        LAMapSpan parent={shift,270+delta};
+        for (int anchor=0;anchor<=2;anchor++) {
+            LAMapSpan child={shift+anchor*delta*.5,270};
+            for (int pass=0;pass<32;pass++) {
+                assert(LAResolveMapSurface(child,parent,270,0,0,&inner));
+                assert(LAMapSpanEqual(inner,parent));
+                child=inner;
+            }
+        }
+    }
+    assert(!LAResolveMapSurface((LAMapSpan){0,100},wide,270,0,0,&inner));
+    assert(!LAResolveMapSurface((LAMapSpan){0,180},wide,270,0,0,&inner));
+    assert(!LAResolveMapSurface((LAMapSpan){8,270},wide,270,0,0,&inner));
+    assert(!LAResolveMapSurface((LAMapSpan){15,270},wide,270,0,-150,&inner));
+    assert(!LAResolveMapSurface(wide,wide,270,NAN,0,&inner));
+    assert(!LAResolveMapSurface(wide,wide,270,0,0,NULL));
+    puts("MAP_SURFACE_OK 2583 anchored layouts x32; offsets, overlays and invalid geometry rejected");
     for (int pass=0;pass<32;pass++) {
         assert(LAResolveMapSpan(result,pill,&result) && LAMapSpanEqual(result,pill));
     }

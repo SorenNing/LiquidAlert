@@ -27,4 +27,18 @@ static inline int LAResolveMapSpan(LAMapSpan native, LAMapSpan pill, LAMapSpan *
     *out=pill;
     return 1;
 }
+// A fixed-width surface can stay centered or pinned to either edge when
+// its parent grows. Never treat a small overlay as the map. The two spans
+// are in the same parent coordinates (including a nonzero bounds origin).
+static inline int LAResolveMapSurface(LAMapSpan child, LAMapSpan parent, double stockWidth,
+                                      double topDelta, double heightDelta, LAMapSpan *out) {
+    if (!out || !isfinite(stockWidth) || stockWidth<120 || !isfinite(child.x) || !isfinite(parent.x) ||
+        !isfinite(child.width) || !isfinite(parent.width) || child.width<120 || parent.width<120 ||
+        !(fabs(topDelta)<=1 && fabs(heightDelta)<=1) || fabs(parent.width-stockWidth)>64) return 0;
+    if (fabs(child.width-stockWidth)>1 && fabs(child.width-parent.width)>1) return 0;
+    double gap=parent.width-child.width, offset=child.x-parent.x;
+    if (fmin(fabs(offset),fmin(fabs(offset-gap),fabs(offset-gap/2)))>1) return 0;
+    *out=parent;
+    return 1;
+}
 #endif
