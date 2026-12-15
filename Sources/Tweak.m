@@ -813,16 +813,6 @@ static CGFloat LAHorizontalProjection(UIView *view, UIWindow *window) {
     return sx;
 }
 
-// Map-only state. A weak path must not keep a replaced remote service alive.
-@interface LAMapResize : NSObject
-@property(nonatomic,weak) UIView *view;
-@property(nonatomic,weak) UIView *owner;
-@property(nonatomic) LAMapSpan original;
-@property(nonatomic) LAMapSpan applied;
-@end
-@implementation LAMapResize
-@end
-
 // Keep UIKit's headers and actions in their original hierarchy.
 // The replacement decoration is fully reversible.
 @interface LANativeParts : NSObject
@@ -851,11 +841,6 @@ static CGFloat LAHorizontalProjection(UIView *view, UIWindow *window) {
 @property(nonatomic) CGAffineTransform textTransform;
 @property(nonatomic,weak) CALayer *entryLayer;
 @property(nonatomic,weak) UIView *mapViewport;
-@property(nonatomic,weak) UIView *mapOwner;
-@property(nonatomic) LAMapSpan originalMapSpan;
-@property(nonatomic) LAMapSpan appliedMapSpan;
-@property(nonatomic,strong) NSHashTable<UIView *> *mapClips;
-@property(nonatomic,strong) NSMutableArray<LAMapResize *> *mapEdits;
 @property(nonatomic) BOOL mapRounded;
 @property(nonatomic) BOOL mapWasClipped;
 @property(nonatomic) CGFloat originalMapRadius;
@@ -954,32 +939,13 @@ static BOOL LASameNativeParts(LANativeParts *a, LANativeParts *b) {
         a.actions==b.actions && a.backdrop==b.backdrop;
 }
 
-static LAMapSpan LAMapHorizontalSpan(CGRect rect) {
-    return (LAMapSpan){CGRectGetMinX(rect),CGRectGetWidth(rect)};
-}
-
-static BOOL LAOwnsMapSpan(LANativeParts *parts, UIView *map) {
-    return map && parts.mapViewport==map && parts.mapOwner && parts.mapOwner==map.superview &&
-        CATransform3DIsIdentity(map.layer.transform) &&
-        LAMapSpanEqual(LAMapHorizontalSpan(map.frame),parts.appliedMapSpan);
-}
-
-// Validate against the stock panel, even on a second UIKit pass with the
-// wider viewport still in place. Never roll back a new vertical layout.
-static CGRect LAOriginalMapRect(UIView *map, UIView *dest, LANativeParts *parts) {
-    if (!LAOwnsMapSpan(parts,map)) return [map convertRect:map.bounds toView:dest];
-    CGRect frame=map.frame;
-    frame.origin.x=parts.originalMapSpan.x;
-    frame.size.width=parts.originalMapSpan.width;
-    return [map.superview convertRect:frame toView:dest];
-}
-
-// Keep the glass mount independent from temporary map clipping changes.
-static BOOL LALocationGlassFits(UIView *parent, UIWindow *window, CGRect target, LANativeParts *parts) {
+// Widen only the decorative glass. Resizing UIKit's content carrier causes
+// Auto Layout and the remote map to anchor their fixed-width content at its left edge.
+static BOOL LALocationGlassFits(UIView *parent, UIWindow *window, CGRect target) {
     for (UIView *view=parent; view && view!=window; view=view.superview) {
         // A custom mask is not necessarily rectangular, even inside bounds.
         if (view.maskView || view.layer.mask) return NO;
-        if ((view.clipsToBounds || view.layer.masksToBounds || [parts.mapClips containsObject:view]) &&
+        if ((view.clipsToBounds || view.layer.masksToBounds) &&
             !CGRectContainsRect(CGRectInset(view.bounds,-.5,-.5),[view convertRect:target fromView:window])) return NO;
     }
     return YES;
@@ -998,7 +964,7 @@ static UIView *LALocationGlassMount(UIView *root, LANativeParts *parts, UIView *
     if (width<=CGRectGetWidth(card)+1) return nil;
     *reason="location-width-content-axes";
     for (UIView *native in @[parts.header,parts.actions,map]) {
-        CGRect rect=native==map ? LAOriginalMapRect(map,window,parts) : LACardRectInWindow(native,window);
+        CGRect rect=LACardRectInWindow(native,window);
         if (!LALocationRectUsable(rect) || fabs(CGRectGetMidX(rect)-center)>4*scale ||
             CGRectGetWidth(rect)>CGRectGetWidth(card)+2*scale) return nil;
     }
@@ -1011,7 +977,7 @@ static UIView *LALocationGlassMount(UIView *root, LANativeParts *parts, UIView *
         UIView *parent=branch.superview;
         if (!parent || parent==window) break;
         CGRect projected=[parent convertRect:target fromView:window];
-        if (LALocationRectUsable(projected) && LALocationGlassFits(parent,window,target,parts)) {
+        if (LALocationRectUsable(projected) && LALocationGlassFits(parent,window,target)) {
             *anchor=branch;
             *frame=projected;
             *reason="location-glass-centered";
@@ -1214,7 +1180,7 @@ static BOOL LAExtendLocationBottom(UIAlertController *alert, LANativeParts *part
         count<2 || count>8 || !LALocationRectUsable(sequence.bounds)) return NO;
     if (!CGAffineTransformIsIdentity(sequence.transform) &&
         (!parts.textViews || !CGAffineTransformEqualToTransform(sequence.transform,parts.stripTransform))) return NO;
-    // Measure from the unchanged map bottom and stock backdrop every time; never
+    // Measure from the unchanged map and stock backdrop every time; never
     // accumulate height from the previous pass or the transformed action strip.
     CGRect body=*glassFrame;
     CGRect panel=[map convertRect:map.bounds toView:parent];
@@ -1264,7 +1230,7 @@ static BOOL LAExtendLocationBottom(UIAlertController *alert, LANativeParts *part
         }
         if (host==alert.viewIfLoaded) inside=NO;
     }
-    if (!LALocationGlassFits(parent,window,projected,parts)) return NO;
+    if (!LALocationGlassFits(parent,window,projected)) return NO;
     for (UIView *v in parts.textViews) {
         if (![texts containsObject:v] && CGAffineTransformEqualToTransform(v.transform,parts.textTransform))
             v.transform=CGAffineTransformIdentity;
@@ -1315,218 +1281,6 @@ static void LAUpdateNativeActionCapsules(UIAlertController *alert, LANativeParts
     }
 }
 
-// Set the native host's horizontal frame only. Normal UIKit resizing tells
-// its child controller to lay out a wider map, including the precision switch.
-static void LASetMapSpan(UIView *map, LAMapSpan span) {
-    CGRect frame=map.frame;
-    if (LAMapSpanEqual(LAMapHorizontalSpan(frame),span)) return;
-    frame.origin.x=span.x;
-    frame.size.width=span.width;
-    map.frame=frame;
-    [map setNeedsLayout];
-}
-
-static void LAUpdateMapClips(LANativeParts *parts, NSHashTable<UIView *> *clips) {
-    for (UIView *v in parts.mapClips) {
-        if (![clips containsObject:v] && !v.clipsToBounds) v.clipsToBounds=YES;
-    }
-    for (UIView *v in clips) {
-        if (v.clipsToBounds) v.clipsToBounds=NO;
-    }
-    parts.mapClips=clips;
-}
-
-// Only restore horizontal changes that still belong to this map. Restore
-// children before their parent, keeping any new vertical layout from UIKit.
-static void LARestoreMapSurfaces(LANativeParts *parts) {
-    for (LAMapResize *edit in parts.mapEdits.reverseObjectEnumerator) {
-        UIView *v=edit.view;
-        if (v && edit.owner && v.superview==edit.owner && [v isDescendantOfView:parts.mapViewport] &&
-            CATransform3DIsIdentity(v.layer.transform) && LAMapSpanEqual(LAMapHorizontalSpan(v.frame),edit.applied))
-            LASetMapSpan(v,edit.original);
-    }
-    parts.mapEdits=nil;
-}
-
-static void LARestoreLocationMapWidth(LANativeParts *parts) {
-    LARestoreMapSurfaces(parts);
-    UIView *map=parts.mapViewport;
-    if (LAOwnsMapSpan(parts,map)) LASetMapSpan(map,parts.originalMapSpan);
-    parts.mapOwner=nil;
-    LAUpdateMapClips(parts,nil);
-}
-
-// A _UISizeTrackingView owns the visible crop. Its direct service canvas
-// can be screen-sized; never run the local equal-height test on that canvas.
-static UIView *LAMapSurface(UIView *host, BOOL *isRemote) {
-    *isRemote=NO;
-    if (!host.window || host.hidden || host.alpha<=.01) return nil;
-    Class tracking=objc_getClass("_UISizeTrackingView");
-    Class remote=objc_getClass("_UIRemoteView"), context=objc_getClass("CALayerHost");
-    UIView *found=nil;
-    if (tracking && [host isKindOfClass:tracking]) {
-        if (!remote || !context) return nil;
-        for (UIView *v in host.subviews) {
-            if (![v isKindOfClass:remote] || v.hidden || v.alpha<=.01) continue;
-            if (found || v.window!=host.window || ![v.layer isKindOfClass:context] ||
-                !LALocationRectUsable(v.bounds)) return nil;
-            found=v;
-        }
-        *isRemote=found!=nil;
-        return found;
-    }
-    // Local MapKit only. Do not enter an unidentified service hierarchy.
-    Class local=objc_getClass("MKMapView");
-    if (!local) return nil;
-    NSMutableArray<UIView *> *queue=[NSMutableArray arrayWithObject:host];
-    for (NSUInteger i=0;i<queue.count;i++) {
-        UIView *v=queue[i];
-        if (v.hidden || v.alpha<=.01 || v.window!=host.window || [v isKindOfClass:UIControl.class] ||
-            [v isKindOfClass:UIImageView.class] || [v isKindOfClass:UILabel.class] ||
-            [v isKindOfClass:UIScrollView.class] || [v isKindOfClass:UIVisualEffectView.class] ||
-            (remote && [v isKindOfClass:remote]) || (context && [v.layer isKindOfClass:context])) continue;
-        if (v!=host && (fabs(CGRectGetHeight(v.bounds)-CGRectGetHeight(host.bounds))>1 ||
-                        CGRectGetWidth(v.bounds)<120)) continue;
-        if ([v isKindOfClass:local]) {
-            if (found) return nil;
-            found=v;
-            continue;
-        }
-        if (queue.count+v.subviews.count>64) return nil;
-        [queue addObjectsFromArray:v.subviews];
-    }
-    return found;
-}
-
-// UIKit may leave a 270 pt child centered, left- or right-pinned within
-// a 300 pt panel. Resize from outside in, re-reading after each layout.
-static BOOL LAResizeMapSurfaces(LANativeParts *parts, const char **reason) {
-    UIView *host=parts.mapViewport;
-    BOOL remote=NO;
-    UIView *surface=LAMapSurface(host,&remote);
-    *reason="location-map-surface-unmatched";
-    if (!surface) return NO;
-    if (remote) {
-        *reason="location-map-remote-coverage";
-        if (surface.superview!=host || !LAOwnsMapSpan(parts,host) || !host.clipsToBounds ||
-            surface.layer.mask || host.layer.mask || !CATransform3DIsIdentity(host.layer.sublayerTransform)) return NO;
-        CGAffineTransform t=surface.transform;
-        if (!CATransform3DIsAffine(surface.layer.transform) || t.b!=0 || t.c!=0 || !(t.a>0 && t.d>0)) return NO;
-        CGRect canvas=[surface convertRect:surface.bounds toView:host], box=host.bounds;
-        if (!LALocationRectUsable(canvas) || !LALocationRectUsable(box) ||
-            !LARemoteMapCovers(LAMapHorizontalSpan(canvas),LAMapHorizontalSpan(box),
-                CGRectGetMinY(canvas),CGRectGetHeight(canvas),CGRectGetMinY(box),CGRectGetHeight(box))) return NO;
-        *reason="location-map-remote-frame"; // Coverage is not proof of remote pixels.
-        return YES;
-    }
-
-    *reason="location-map-surface-geometry";
-    NSMutableArray<UIView *> *path=[NSMutableArray new];
-    for (UIView *v=surface;v!=host;v=v.superview) {
-        if (!v || path.count>=12 || v.maskView || v.layer.mask || !CATransform3DIsIdentity(v.layer.transform) ||
-            !CATransform3DIsIdentity(v.superview.layer.sublayerTransform)) return NO;
-        [path insertObject:v atIndex:0];
-    }
-    // Replacing a service invalidates its saved frames, not the alert.
-    for (LAMapResize *edit in parts.mapEdits) {
-        if (!edit.view || ![path containsObject:edit.view] || edit.owner!=edit.view.superview) {
-            LARestoreMapSurfaces(parts);
-            break;
-        }
-    }
-    UIView *parent=host;
-    for (UIView *v in path) {
-        if (v.superview!=parent || v.window!=host.window || !LALocationRectUsable(v.frame)) return NO;
-        CGRect box=parent.bounds, old=v.frame;
-        LAMapSpan current=LAMapHorizontalSpan(old), target;
-        if (!LAResolveMapSurface(current,LAMapHorizontalSpan(box),parts.originalMapSpan.width,
-                CGRectGetMinY(old)-CGRectGetMinY(box),CGRectGetHeight(old)-CGRectGetHeight(box),&target)) return NO;
-        if (!LAMapSpanEqual(current,target)) {
-            LAMapResize *saved=nil;
-            for (LAMapResize *item in parts.mapEdits) if (item.view==v) { saved=item; break; }
-            if (!saved) {
-                saved=[LAMapResize new];
-                saved.view=v;
-                saved.owner=parent;
-                if (!parts.mapEdits) parts.mapEdits=[NSMutableArray new];
-                [parts.mapEdits addObject:saved];
-            }
-            if (!LAMapSpanEqual(current,saved.applied)) saved.original=current;
-            saved.applied=target;
-            LASetMapSpan(v,target);
-            [v layoutIfNeeded];
-        }
-        *reason="location-map-surface-reset";
-        if (v.superview!=parent || !LAMapSpanEqual(LAMapHorizontalSpan(v.frame),target) ||
-            fabs(CGRectGetMinY(v.frame)-CGRectGetMinY(old))>.5 ||
-            fabs(CGRectGetHeight(v.frame)-CGRectGetHeight(old))>.5) return NO;
-        parent=v;
-    }
-    if (!LAOwnsMapSpan(parts,host) || !host.window || surface.window!=host.window) return NO;
-    CGRect final=[surface convertRect:surface.bounds toView:host];
-    if (!LALocationRectUsable(final) || !LAMapSpanEqual(LAMapHorizontalSpan(final),LAMapHorizontalSpan(host.bounds))) return NO;
-    *reason="location-map-local-frame";
-    return YES;
-}
-
-// Read the existing capsule edges as a reference. Only the map is resized.
-static BOOL LAAlignLocationMap(UIView *root, LANativeParts *parts, const char **reason) {
-    *reason="location-map-width-geometry";
-    UIView *map=parts.mapViewport, *owner=map.superview, *card=parts.decoration;
-    CALayer *pill=parts.actionCapsules.firstObject;
-    UIWindow *window=card.window;
-    if (!window || map.window!=window || !owner || !pill || pill.superlayer!=card.layer ||
-        !CATransform3DIsIdentity(map.layer.transform) || !(LAHorizontalProjection(owner,window)>.15)) return NO;
-    CGRect before=[map convertRect:map.bounds toView:card];
-    CGRect goal=[owner convertRect:pill.frame fromView:card];
-    CGRect target=map.frame;
-    if (!LALocationRectUsable(before) || !LALocationRectUsable(goal) || !LALocationRectUsable(target)) return NO;
-    LAMapSpan stock=LAOwnsMapSpan(parts,map) ? parts.originalMapSpan : LAMapHorizontalSpan(target);
-    LAMapSpan wanted;
-    if (!LAResolveMapSpan(stock,LAMapHorizontalSpan(goal),&wanted)) return NO;
-    target.origin.x=wanted.x;
-    target.size.width=wanted.width;
-
-    // Never expand and immediately undo the panel while the map is loading.
-    // Re-resolve after layout too, since UIKit can replace a remote view.
-    *reason="location-map-surface-unmatched";
-    BOOL remote=NO;
-    if (!LAMapSurface(map,&remote)) return NO;
-    // Only release lateral clipping within this alert. Do not reveal hidden
-    // rows in a scrolling header, remove masks, or modify a window.
-    *reason="location-map-width-clipped";
-    NSHashTable<UIView *> *clips=nil;
-    for (UIView *v=owner;v && v!=window;v=v.superview) {
-        CGRect rect=[v convertRect:target fromView:owner];
-        CGRect bounds=CGRectInset(v.bounds,-.5,-.5);
-        if (CGRectContainsRect(bounds,rect)) continue;
-        if (v.maskView || v.layer.mask) return NO;
-        if (!v.clipsToBounds && ![parts.mapClips containsObject:v]) continue;
-        if (![v isDescendantOfView:root] || CGRectGetMinY(rect)<CGRectGetMinY(bounds) ||
-            CGRectGetMaxY(rect)>CGRectGetMaxY(bounds)) return NO;
-        if ([v isKindOfClass:UIScrollView.class] &&
-            ((UIScrollView *)v).contentSize.height>CGRectGetHeight(v.bounds)+2) return NO;
-        if (!clips) clips=[NSHashTable weakObjectsHashTable];
-        [clips addObject:v];
-    }
-    LAUpdateMapClips(parts,clips);
-    parts.mapOwner=owner;
-    parts.originalMapSpan=stock;
-    parts.appliedMapSpan=wanted;
-    *reason="location-map-width-reset";
-    if (!LAMapSpanEqual(LAMapHorizontalSpan(map.frame),wanted)) {
-        LASetMapSpan(map,wanted);
-        [map layoutIfNeeded];
-    }
-    if (!LAOwnsMapSpan(parts,map) || map.window!=window) return NO;
-    CGRect after=[map convertRect:map.bounds toView:card];
-    if (!LALocationRectUsable(after) || fabs(CGRectGetMinX(after)-CGRectGetMinX(pill.frame))>.5 ||
-        fabs(CGRectGetMaxX(after)-CGRectGetMaxX(pill.frame))>.5 ||
-        fabs(CGRectGetMinY(after)-CGRectGetMinY(before))>.5 ||
-        fabs(CGRectGetHeight(after)-CGRectGetHeight(before))>.5) return NO;
-    return LAResizeMapSurfaces(parts,reason);
-}
-
 // Move glass and native content together only when they share an isolated
 // card-sized carrier. Never animate the window, dimmer, or remote map alone.
 static void LAPlayNativeLocationEntrance(LANativeParts *parts, LAPresentation *state, LAConfig config) {
@@ -1561,7 +1315,6 @@ static void LARestoreNativeParts(UIAlertController *alert) {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     UIView *map=parts.mapViewport;
-    LARestoreLocationMapWidth(parts);
     if (map && parts.mapRounded) {
         if (map.layer.cornerRadius==parts.appliedMapRadius) map.layer.cornerRadius=parts.originalMapRadius;
         if (parts.originalMapCurve && [map.layer.cornerCurve isEqualToString:kCACornerCurveContinuous])
@@ -1581,7 +1334,6 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
                                const char **backdropClass, const char **layoutReason) {
     LANativeParts *next=LAResolveNativeParts(alert.viewIfLoaded,map!=nil,failure,backdropClass);
     if (map && !next) return NO;
-    LANativeParts *parts=objc_getAssociatedObject(alert,&kNativeParts);
     if (map) {
         if (failure) *failure="location-map-ancestry";
         // The hosted map must occupy its own panel, not the header or actions.
@@ -1590,7 +1342,7 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
             [next.actions isDescendantOfView:map] || [map isDescendantOfView:next.actions] ||
             [next.backdrop isDescendantOfView:map] || [map isDescendantOfView:next.backdrop]) return NO;
         if (failure) *failure="location-map-geometry";
-        CGRect frame=LAOriginalMapRect(map,next.group,parts);
+        CGRect frame=[map convertRect:map.bounds toView:next.group];
         CGRect actions=[next.actions convertRect:next.actions.bounds toView:next.group];
         if (CGRectIsEmpty(actions) || CGRectIsEmpty(frame) || CGRectIsInfinite(frame) ||
             CGRectGetWidth(frame)<120 || CGRectGetHeight(frame)<60 ||
@@ -1598,6 +1350,7 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
             CGRectGetMaxY(frame)>CGRectGetMinY(actions)+2) return NO;
         next.mapViewport=map;
     }
+    LANativeParts *parts=objc_getAssociatedObject(alert,&kNativeParts);
     if (parts && (!next || parts.outer!=next.outer || parts.group!=next.group ||
         parts.header!=next.header || parts.actions!=next.actions || parts.backdrop!=next.backdrop ||
         parts.mapViewport!=next.mapViewport)) {
@@ -1619,7 +1372,7 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
         // Do not start a width change after appearance. Existing wide glass
         // tracks later UIKit layout passes independently of bottom expansion.
         if (state && (!state.locationWidthLocked || state.locationUsesWideGlass)) {
-            UIView *mount=LALocationGlassMount(alert.viewIfLoaded,parts ?: next,map,&anchor,&glassFrame,&reason);
+            UIView *mount=LALocationGlassMount(alert.viewIfLoaded,next,map,&anchor,&glassFrame,&reason);
             if (mount) {
                 parent=mount;
                 wideGlass=YES;
@@ -1689,12 +1442,6 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
         if (![map.layer.cornerCurve isEqualToString:kCACornerCurveContinuous]) map.layer.cornerCurve=kCACornerCurveContinuous;
         if (!map.clipsToBounds) map.clipsToBounds=YES;
     }
-    if (map) {
-        const char *mapReason=NULL;
-        if (!extended || !wideGlass || !LAAlignLocationMap(alert.viewIfLoaded,parts,&mapReason))
-            LARestoreLocationMapWidth(parts);
-        if (mapReason && layoutReason) *layoutReason=mapReason;
-    }
     if (attached && map) LAPlayNativeLocationEntrance(parts,state,config);
     [CATransaction commit];
     if (!attached) {
@@ -1753,8 +1500,8 @@ static BOOL LAIsLocationPrompt(UIAlertController *alert) {
         [extension isEqualToString:@"com.apple.corelocation.CoreLocationVanillaWhenInUseAuthPromptPlugin"];
 }
 
-// Identify the native location host in the existing child-controller hierarchy.
-// Never reparent it or add a touchable view over its precise-location control.
+// Look only inside the alert's existing child-controller hierarchy. Clip the
+// single native map host in place; never move it or add a touchable view.
 static UIView *LANativeLocationViewport(UIAlertController *alert, const char **failure) {
     if (failure) *failure="location-host-not-ready";
     if (alert.preferredStyle!=UIAlertControllerStyleAlert || alert.textFields.count || alert.actions.count<2) return nil;

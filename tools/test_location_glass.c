@@ -25,69 +25,6 @@ int main(void) {
     assert(near((width-strip.width)/2,14) && near(strip.first,270));
     assert(near(strip.bottom,454) && near(LAActionStripHeight(392,strip)-392,62));
     assert(near(LAActionStripHeight(454,strip),454) && near(LAActionStripHeight(480,strip),480));
-    // Native map spans [29,299] in card coordinates; buttons span [14,314].
-    LAMapSpan native={29,270}, pill={14,strip.width}, result={0,0};
-    assert(LAResolveMapSpan(native,pill,&result));
-    assert(near(result.width,300) && near(native.x-result.x,15));
-    assert(near(result.x+result.width-native.x-native.width,15));
-    assert(near(result.x,14) && near(width-result.width-result.x,14));
-    assert(!LAMapSpanEqual(result,native));
-    // Screen-sized remote canvas vs. a cropped viewport. Vary the unobserved
-    // height and origin; do not assume a particular service anchor.
-    LAMapSpan full={0,430}, viewport={center-result.width/2,result.width};
-    assert(near(viewport.x,65) && near(viewport.width,300));
-    assert(LARemoteMapCovers(full,viewport,0,932,319,180));
-    assert(LARemoteMapCovers((LAMapSpan){-65,430},(LAMapSpan){0,300},-319,932,0,180));
-    assert(LARemoteMapCovers(viewport,viewport,0,180,0,180));
-    assert(!LARemoteMapCovers((LAMapSpan){80,270},viewport,0,180,0,180));
-    assert(!LARemoteMapCovers((LAMapSpan){66,430},viewport,0,180,0,180));
-    assert(!LARemoteMapCovers((LAMapSpan){-66,430},viewport,0,180,0,180));
-    assert(!LARemoteMapCovers(full,viewport,1,932,0,180));
-    assert(!LARemoteMapCovers(full,viewport,-2,181,0,180));
-    assert(!LARemoteMapCovers(full,viewport,0,179,0,180));
-    assert(!LARemoteMapCovers(full,viewport,NAN,932,0,180));
-    assert(!LARemoteMapCovers((LAMapSpan){0,INFINITY},viewport,0,932,0,180));
-    for (int x=-140; x<=10; ++x) for (int y=-760; y<=10; ++y) {
-        int covered=LARemoteMapCovers((LAMapSpan){x,430},(LAMapSpan){0,300},y,932,0,180);
-        assert(covered==(x>=-130 && x<=0 && y>=-752 && y<=0));
-    }
-    puts("REMOTE_MAP_OK 270 -> 300 inside 430, all four edges + 116421 origin pairs");
-    // Local full-height children may need a separate frame adjustment.
-    LAMapSpan inner, wide={0,300};
-    for (int shift=-10;shift<=10;shift++) for (int delta=-10;delta<=30;delta++) {
-        LAMapSpan parent={shift,270+delta};
-        for (int anchor=0;anchor<=2;anchor++) {
-            LAMapSpan child={shift+anchor*delta*.5,270};
-            for (int pass=0;pass<32;pass++) {
-                assert(LAResolveMapSurface(child,parent,270,0,0,&inner));
-                assert(LAMapSpanEqual(inner,parent));
-                child=inner;
-            }
-        }
-    }
-    assert(!LAResolveMapSurface((LAMapSpan){0,100},wide,270,0,0,&inner));
-    assert(!LAResolveMapSurface((LAMapSpan){0,180},wide,270,0,0,&inner));
-    assert(!LAResolveMapSurface((LAMapSpan){8,270},wide,270,0,0,&inner));
-    assert(!LAResolveMapSurface((LAMapSpan){15,270},wide,270,0,-150,&inner));
-    assert(!LAResolveMapSurface(wide,wide,270,NAN,0,&inner));
-    assert(!LAResolveMapSurface(wide,wide,270,0,0,NULL));
-    puts("MAP_SURFACE_OK 2583 anchored layouts x32; offsets, overlays and invalid geometry rejected");
-    for (int pass=0;pass<32;pass++) {
-        assert(LAResolveMapSpan(result,pill,&result) && LAMapSpanEqual(result,pill));
-    }
-    // Walk all supported glass widths and converted parent origins, including negative X.
-    for (int card=288;card<=328;card++) for (int shift=-100;shift<=100;shift++) {
-        LAMapSpan host={shift+(card-270)/2.0,270};
-        LAMapSpan row={shift+LAButtonSideInset,LAButtonStackWidth(card)};
-        assert(LAResolveMapSpan(host,row,&result));
-        assert(near(result.x-shift,14) && near(shift+card-result.x-result.width,14));
-        assert(near(result.x+result.width/2,host.x+host.width/2));
-    }
-    assert(!LAResolveMapSpan(native,(LAMapSpan){NAN,300},&result));
-    assert(!LAResolveMapSpan(native,(LAMapSpan){29,300},&result));
-    assert(!LAResolveMapSpan(native,(LAMapSpan){-10,348},&result));
-    assert(!LAResolveMapSpan(native,pill,NULL));
-    puts("LOCATION_MAP_SPAN_OK 270 -> 300, +15 each edge, 14 pt inset; 8241 layouts and 32 repeats");
     assert(near(strip.bottom-LAActionStripY(strip,2)-strip.height,14));
     // Final 328 x 454 card on the 430 x 932 display, not the inset safe-area center.
     double x=LACenteredOrigin(0,430,width), y=LACenteredOrigin(0,932,strip.bottom);
