@@ -22,6 +22,7 @@ static LAConfig LADefaultConfig(void) {
     cfg.springMotion = LA_DEFAULT_SPRING_MOTION;
     cfg.capsuleButtons = LA_DEFAULT_CAPSULE_BUTTONS;
     cfg.cornerRadius = LA_DEFAULT_CORNER_RADIUS;
+    cfg.glassTransparency = LA_DEFAULT_GLASS_TRANSPARENCY;
     cfg.rimGlow = cfg.rimShade = cfg.cardShadow = LA_DEFAULT_GLASS_GAIN;
     return cfg;
 }
@@ -56,6 +57,9 @@ static void LAApplyDictToConfig(NSDictionary *dict, LAConfig *cfg) {
     }
     if ((v = dict[LA_KEY_CARD_SHADOW]) != nil && [v respondsToSelector:@selector(floatValue)]) {
         cfg->cardShadow = LAClampFloat([v floatValue], 0.0f, LA_MAX_GLASS_GAIN);
+    }
+    if ((v = dict[LA_KEY_GLASS_TRANSPARENCY]) != nil && [v respondsToSelector:@selector(floatValue)]) {
+        cfg->glassTransparency = LAClampFloat([v floatValue], 0.0f, 100.0f);
     }
     if ((v = dict[LA_KEY_CORNER_RADIUS]) != nil && [v respondsToSelector:@selector(floatValue)]) {
         cfg->cornerRadius = LAClampFloat([v floatValue], 18.0f, 44.0f);

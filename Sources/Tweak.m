@@ -874,6 +874,7 @@ static void LAApplyLocationWidthEdit(LALocationWidthEdit *edit) {
 @property(nonatomic,strong) LALocationWidthEdit *widthEdit;
 @property(nonatomic,strong) UIView *decoration;
 @property(nonatomic,strong) UIVisualEffectView *glass;
+@property(nonatomic,strong) LAGlassPlatterFill *fill;
 @property(nonatomic,strong) LAGlassPlatterChrome *chrome;
 @property(nonatomic,weak) UIView *mapViewport;
 @property(nonatomic) BOOL mapRounded;
@@ -882,7 +883,6 @@ static void LAApplyLocationWidthEdit(LALocationWidthEdit *edit) {
 @property(nonatomic) CGFloat appliedMapRadius;
 @property(nonatomic,copy) CALayerCornerCurve originalMapCurve;
 @property(nonatomic) BOOL backdropWasHidden;
-@property(nonatomic) BOOL dark;
 @end
 @implementation LANativeParts
 @end
@@ -1171,18 +1171,16 @@ static BOOL LAApplyNativeParts(UIAlertController *alert, LAConfig config, UIView
         parts.decoration=[[UIView alloc] initWithFrame:next.backdropFrame];
         parts.decoration.userInteractionEnabled=NO;
         parts.decoration.accessibilityElementsHidden=YES;
-        parts.glass=[[UIVisualEffectView alloc] initWithEffect:LAGlassPlatterMaterial(dark)];
+        parts.glass=[[UIVisualEffectView alloc] initWithEffect:nil];
+        parts.fill=[LAGlassPlatterFill new];
         parts.glass.clipsToBounds=YES;
         parts.glass.layer.cornerCurve=kCACornerCurveContinuous;
         parts.chrome=[LAGlassPlatterChrome new];
-        parts.dark=dark;
         [parts.decoration addSubview:parts.glass];
         [parent insertSubview:parts.decoration belowSubview:backdrop];
         objc_setAssociatedObject(alert,&kNativeParts,parts,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    } else if (parts.dark!=dark) {
-        parts.glass.effect=LAGlassPlatterMaterial(dark);
-        parts.dark=dark;
     }
+    [parts.fill applyToView:parts.glass dark:dark transparency:config.glassTransparency];
     if (!CGRectEqualToRect(parts.decoration.frame,next.backdropFrame)) parts.decoration.frame=next.backdropFrame;
     CGRect body=parts.decoration.bounds;
     if (!CGRectEqualToRect(parts.glass.frame,body)) parts.glass.frame=body;

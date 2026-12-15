@@ -16,6 +16,11 @@
 - (void)detach;
 @end
 
+// Adjust only a dedicated decorative effect view, never a content container.
+@interface LAGlassPlatterFill : NSObject
+- (void)applyToView:(UIVisualEffectView *)view dark:(BOOL)dark transparency:(CGFloat)transparency;
+@end
+
 UIBlurEffect *LAGlassPlatterMaterial(BOOL dark);
 
 #endif /* LIQUID_ALERT_GLASS_VIEW_H */

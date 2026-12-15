@@ -254,6 +254,18 @@ def check_custom_appearance() -> None:
         assert (row["cell"], row["min"], row["default"], row["max"]) == ("PSSliderCell", 0, 1, 3)
         assert f"cfg->{field} = LAClampFloat" in runtime
         assert f"config.{field}" in renderer
+    sliders = [(i, row) for i, row in enumerate(prefs) if row.get("cell") == "PSSliderCell"]
+    assert [(row["key"], prefs[i-1].get("label")) for i, row in sliders] == [
+        ("CornerRadius", "卡片外观 · 弹窗圆角"), ("RimGlow", "亮边强度"), ("RimShade", "暗边强度"),
+        ("CardShadow", "阴影强度"), ("GlassTransparency", "玻璃透明度")]
+    assert all(prefs[i-1].get("cell")=="PSGroupCell" for i, _ in sliders)
+    transparent=settings["GlassTransparency"]
+    assert (transparent["min"], transparent["default"], transparent["max"]) == (0, 0, 100)
+    assert "cfg->glassTransparency = LAClampFloat([v floatValue], 0.0f, 100.0f);" in runtime
+    assert "old.glassTransparency==config.glassTransparency" in renderer
+    assert "[self.fill applyToView:self.platter dark:dark transparency:self.appearance.glassTransparency]" in renderer
+    assert "[parts.fill applyToView:parts.glass dark:dark transparency:config.glassTransparency]" in src
+    assert "animator.fractionComplete=1-transparency/100.0" in renderer and "weakView.effect=LAGlassPlatterMaterial(dark)" in renderer
     assert "LA_GP_SHADOW_OPACITY*config.cardShadow" in renderer
     assert "LAGPBoostByte(p.shade,shadeGain)" in renderer and "LAGPBoostByte(p.glow,glowGain)" in renderer
     assert "[saved.capsule removeFromSuperview]" in src and "saved.capsule.userInteractionEnabled=NO" in src

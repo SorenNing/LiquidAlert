@@ -10,6 +10,43 @@ UIBlurEffect *LAGlassPlatterMaterial(BOOL dark) {
     return [UIBlurEffect effectWithStyle:dark ? UIBlurEffectStyleSystemUltraThinMaterialDark : UIBlurEffectStyleSystemUltraThinMaterialLight];
 }
 
+@interface LAGlassPlatterFill ()
+@property(nonatomic,weak) UIVisualEffectView *view;
+@property(nonatomic,strong) UIViewPropertyAnimator *animator;
+@property(nonatomic) CGFloat transparency;
+@property(nonatomic) BOOL dark;
+@end
+
+@implementation LAGlassPlatterFill
+- (void)applyToView:(UIVisualEffectView *)view dark:(BOOL)dark transparency:(CGFloat)transparency {
+    if (self.view==view && self.dark==dark && self.transparency==transparency) return;
+    [self.animator stopAnimation:YES];
+    self.animator=nil;
+    self.view=view;
+    self.dark=dark;
+    self.transparency=transparency;
+    if (transparency<=0) {
+        view.effect=LAGlassPlatterMaterial(dark);
+        return;
+    }
+    view.effect=nil;
+    if (transparency>=100) return;
+    // Interpolate the UIKit effect, not the alpha of a view hierarchy.
+    __weak UIVisualEffectView *weakView=view;
+    UIViewPropertyAnimator *animator=[[UIViewPropertyAnimator alloc] initWithDuration:1 curve:UIViewAnimationCurveLinear animations:^{
+        weakView.effect=LAGlassPlatterMaterial(dark);
+    }];
+    animator.scrubsLinearly=YES;
+    [animator startAnimation];
+    [animator pauseAnimation];
+    animator.fractionComplete=1-transparency/100.0;
+    self.animator=animator;
+}
+- (void)dealloc {
+    [_animator stopAnimation:YES];
+}
+@end
+
 static CGImageRef __attribute__((cf_returns_retained)) LAGPMakeImage(const uint8_t *pixels, size_t w, size_t h, CGColorSpaceRef space) {
     CFDataRef data=CFDataCreate(kCFAllocatorDefault,pixels,(CFIndex)(w*h*4));
     if (!data) return NULL;
@@ -129,7 +166,7 @@ static NSArray *LAGPRimImages(CGSize size, CGRect body, CGFloat radius, CGFloat 
 @property(nonatomic,strong) UIVisualEffectView *platter;
 @property(nonatomic,strong) LAGlassPlatterChrome *chrome;
 @property(nonatomic) LAConfig appearance;
-@property(nonatomic) BOOL dark;
+@property(nonatomic,strong) LAGlassPlatterFill *fill;
 @end
 
 @implementation LiquidAlertGlassView
@@ -138,8 +175,8 @@ static NSArray *LAGPRimImages(CGSize size, CGRect body, CGFloat radius, CGFloat 
     self.userInteractionEnabled=NO;
     self.opaque=NO;
     _appearance=config;
-    _dark=self.traitCollection.userInterfaceStyle==UIUserInterfaceStyleDark;
-    _platter=[[UIVisualEffectView alloc] initWithEffect:LAGlassPlatterMaterial(_dark)];
+    _platter=[[UIVisualEffectView alloc] initWithEffect:nil];
+    _fill=[LAGlassPlatterFill new];
     _platter.userInteractionEnabled=NO;
     _platter.clipsToBounds=YES;
     [self addSubview:_platter];
@@ -150,7 +187,8 @@ static NSArray *LAGPRimImages(CGSize size, CGRect body, CGFloat radius, CGFloat 
 - (void)updateAppearance:(LAConfig)config {
     LAConfig old=self.appearance;
     if (old.cornerRadius==config.cornerRadius && old.rimGlow==config.rimGlow &&
-        old.rimShade==config.rimShade && old.cardShadow==config.cardShadow) return;
+        old.rimShade==config.rimShade && old.cardShadow==config.cardShadow &&
+        old.glassTransparency==config.glassTransparency) return;
     self.appearance=config;
     [self setNeedsLayout];
 }
@@ -165,7 +203,7 @@ static NSArray *LAGPRimImages(CGSize size, CGRect body, CGFloat radius, CGFloat 
     BOOL dark=self.traitCollection.userInterfaceStyle==UIUserInterfaceStyleDark;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    if (self.dark!=dark) { self.dark=dark; self.platter.effect=LAGlassPlatterMaterial(dark); }
+    [self.fill applyToView:self.platter dark:dark transparency:self.appearance.glassTransparency];
     self.platter.frame=body;
     self.platter.layer.cornerRadius=radius;
     [self.chrome applyToView:self body:body radius:radius dark:dark config:self.appearance];

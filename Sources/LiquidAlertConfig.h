@@ -12,6 +12,8 @@
 #define LA_KEY_SPRING_MOTION      @"SpringMotion"
 #define LA_KEY_CAPSULE_BUTTONS    @"CapsuleButtons"
 #define LA_KEY_CORNER_RADIUS      @"CornerRadius"
+#define LA_KEY_GLASS_TRANSPARENCY @"GlassTransparency"
+#define LA_DEFAULT_GLASS_TRANSPARENCY 0.0f
 
 #define LA_DEFAULT_ENABLED          YES
 #define LA_DEFAULT_SPRING_MOTION    YES
@@ -34,6 +36,7 @@ typedef struct {
     BOOL springMotion;
     BOOL capsuleButtons;
     float cornerRadius;
+    float glassTransparency; // Percentage; zero keeps the original glass material.
     float rimGlow, rimShade, cardShadow;
 } LAConfig;
 

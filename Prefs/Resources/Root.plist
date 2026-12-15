@@ -73,9 +73,9 @@
             <key>cell</key>
             <string>PSGroupCell</string>
             <key>label</key>
-            <string>卡片外观</string>
+            <string>卡片外观 · 弹窗圆角</string>
             <key>footerText</key>
-            <string>弹窗圆角默认 34 pt。亮边、暗边和阴影各自可调；0 关闭，1 为默认强度，输入框胶囊也使用这些设置。</string>
+            <string>默认 34 pt。</string>
         </dict>
         <dict>
             <key>cell</key>
@@ -98,6 +98,12 @@
 
         <dict>
             <key>cell</key>
+            <string>PSGroupCell</string>
+            <key>label</key>
+            <string>亮边强度</string>
+        </dict>
+        <dict>
+            <key>cell</key>
             <string>PSSliderCell</string>
             <key>default</key>
             <real>1.0</real>
@@ -112,7 +118,13 @@
             <key>key</key>
             <string>RimGlow</string>
             <key>label</key>
-            <string>亮边</string>
+            <string>亮边强度</string>
+        </dict>
+        <dict>
+            <key>cell</key>
+            <string>PSGroupCell</string>
+            <key>label</key>
+            <string>暗边强度</string>
         </dict>
         <dict>
             <key>cell</key>
@@ -130,7 +142,15 @@
             <key>key</key>
             <string>RimShade</string>
             <key>label</key>
-            <string>暗边</string>
+            <string>暗边强度</string>
+        </dict>
+        <dict>
+            <key>cell</key>
+            <string>PSGroupCell</string>
+            <key>label</key>
+            <string>阴影强度</string>
+            <key>footerText</key>
+            <string>亮边、暗边、阴影：0 关闭，1 为默认强度。输入框胶囊也使用这三项设置。</string>
         </dict>
         <dict>
             <key>cell</key>
@@ -148,7 +168,34 @@
             <key>key</key>
             <string>CardShadow</string>
             <key>label</key>
-            <string>阴影</string>
+            <string>阴影强度</string>
+        </dict>
+
+        <dict>
+            <key>cell</key>
+            <string>PSGroupCell</string>
+            <key>label</key>
+            <string>玻璃透明度</string>
+            <key>footerText</key>
+            <string>0 保持原玻璃材质；数值越高越透明，100 不显示玻璃底材。文字、地图、按钮和光边不受影响。</string>
+        </dict>
+        <dict>
+            <key>cell</key>
+            <string>PSSliderCell</string>
+            <key>default</key>
+            <real>0.0</real>
+            <key>min</key>
+            <real>0.0</real>
+            <key>max</key>
+            <real>100.0</real>
+            <key>showValue</key>
+            <true/>
+            <key>defaults</key>
+            <string>com.ning.liquidalert</string>
+            <key>key</key>
+            <string>GlassTransparency</string>
+            <key>label</key>
+            <string>玻璃透明度</string>
         </dict>
 
         <dict>
