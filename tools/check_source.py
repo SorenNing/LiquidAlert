@@ -346,7 +346,14 @@ def check_native_routes() -> None:
     assert 'MIN(LACardWidth,CGRectGetWidth(safe)-32)' in native
     assert 'LAScaleLocationGroup' not in src and 'location-width-scaled' not in src
     assert 'CGAffineTransformMakeScale' not in width + native
-    assert 'CGFloat newWidth=span/LAHorizontalProjection(view,window);' in native
+    reflow = native.split('static BOOL LAApplyLocationFrames(', 1)[1].split('static BOOL LALocationWidthMatches(', 1)[0]
+    assert 'CGFloat midX=CGRectGetMidX(target)+offset*ratio;' in reflow
+    assert 'CGFloat newWidth=saved.width;' in reflow and 'if (saved.expandsWithCard)' in reflow
+    assert 'newWidth=span/LAHorizontalProjection(view,window);' in reflow
+    assert 'BOOL expandsWithCard=region==backdrop;' in native
+    assert 'LAAddLocationFrame(frames,view,window,NO)' in native
+    assert 'fabs(CGRectGetMidX(rect)-CGRectGetMidX(card))<=6' in native
+    assert 'CGPointMake(midX,CGRectGetMidY(saved.originalInWindow))' in reflow
     assert 'view.bounds=bounds;' in native and 'view.center=center;' in native
     assert 'for (UIView *region in @[header,actions,backdrop,map])' in native
     assert 'LARestoreLocationWidth(parts.widthEdit)' in native

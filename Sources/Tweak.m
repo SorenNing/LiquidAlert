@@ -768,6 +768,7 @@ static id LAReadObject(id object, const char *method) {
 @property(nonatomic) CGFloat width;
 @property(nonatomic) CGFloat centerX;
 @property(nonatomic) CGRect originalInWindow;
+@property(nonatomic) BOOL expandsWithCard;
 @property(nonatomic) CGFloat appliedWidth;
 @property(nonatomic) CGFloat appliedCenterX;
 @property(nonatomic) BOOL changed;
@@ -957,8 +958,13 @@ static BOOL LASameNativeParts(LANativeParts *a, LANativeParts *b) {
         a.actions==b.actions && a.backdrop==b.backdrop;
 }
 
-static BOOL LAAddLocationFrame(NSMutableArray<LALocationFrame *> *frames, UIView *view, UIWindow *window) {
-    for (LALocationFrame *saved in frames) if (saved.view==view) return YES;
+static BOOL LAAddLocationFrame(NSMutableArray<LALocationFrame *> *frames, UIView *view, UIWindow *window,
+                               BOOL expandsWithCard) {
+    for (LALocationFrame *saved in frames) {
+        if (saved.view!=view) continue;
+        saved.expandsWithCard|=expandsWithCard;
+        return YES;
+    }
     CGRect rect=LACardRectInWindow(view,window);
     if (!LAFrameReflowCanEdit(view,window,rect)) return NO;
     if (frames.count>=144) return NO;
@@ -968,6 +974,7 @@ static BOOL LAAddLocationFrame(NSMutableArray<LALocationFrame *> *frames, UIView
     saved.width=CGRectGetWidth(view.bounds);
     saved.centerX=view.center.x;
     saved.originalInWindow=rect;
+    saved.expandsWithCard=expandsWithCard;
     [frames addObject:saved];
     return YES;
 }
@@ -982,14 +989,15 @@ static BOOL LACollectLocationRows(NSMutableArray<LALocationFrame *> *frames, UIV
         if (view==map || view.hidden || view.alpha<=0.01) continue;
         CGRect rect=LACardRectInWindow(view,window);
         CGFloat left=CGRectGetMinX(rect)-CGRectGetMinX(card), right=CGRectGetMaxX(card)-CGRectGetMaxX(rect);
+        BOOL centeredLabel=[view isKindOfClass:UILabel.class] && fabs(left-right)<=12;
+        BOOL centeredRow=left<=52 && right<=52 && fabs(left-right)<=24;
         if (view!=root && LALocationRectUsable(rect) && left>=-2 && right>=-2 &&
-            left<=52 && right<=52 && fabs(left-right)<=24) {
+            (centeredLabel || centeredRow)) {
             // Skip auxiliary rows that are not measurable yet; the essential
             // header, map, backdrop and action paths remain mandatory.
-            if (LAFrameReflowCanEdit(view,window,rect) && !LAAddLocationFrame(frames,view,window)) return NO;
+            if (LAFrameReflowCanEdit(view,window,rect) && !LAAddLocationFrame(frames,view,window,NO)) return NO;
         }
-        if ([view isKindOfClass:UILabel.class] || [view isKindOfClass:UIControl.class] ||
-            [view isKindOfClass:UIVisualEffectView.class]) continue;
+        if ([view isKindOfClass:UILabel.class] || [view isKindOfClass:UIVisualEffectView.class]) continue;
         NSArray<UIView *> *subviews=view.subviews;
         if (queue.count+subviews.count>144) return NO;
         [queue addObjectsFromArray:subviews];
@@ -1012,11 +1020,17 @@ static BOOL LAApplyLocationFrames(LALocationWidthEdit *edit, CGRect target, CGFl
     CGFloat delta=target.size.width-edit.originalCard.size.width*ratio;
     for (LALocationFrame *saved in edit.frames) {
         UIView *view=saved.view;
-        CGFloat x=CGRectGetMinX(target)+(CGRectGetMinX(saved.originalInWindow)-CGRectGetMinX(edit.originalCard))*ratio;
-        CGFloat span=CGRectGetWidth(saved.originalInWindow)*ratio+delta;
-        CGFloat newWidth=span/LAHorizontalProjection(view,window);
+        // Center on the new glass, not on its leading edge. Keep the native
+        // content width so UIKit's narrower map/label internals stay centered.
+        CGFloat offset=CGRectGetMidX(saved.originalInWindow)-CGRectGetMidX(edit.originalCard);
+        CGFloat midX=CGRectGetMidX(target)+offset*ratio;
+        CGFloat newWidth=saved.width;
+        if (saved.expandsWithCard) {
+            CGFloat span=CGRectGetWidth(saved.originalInWindow)*ratio+delta;
+            newWidth=span/LAHorizontalProjection(view,window);
+        }
         CGPoint center=view.center;
-        center.x=[view.superview convertPoint:CGPointMake(x+span/2,CGRectGetMidY(saved.originalInWindow)) fromView:window].x;
+        center.x=[view.superview convertPoint:CGPointMake(midX,CGRectGetMidY(saved.originalInWindow)) fromView:window].x;
         CGRect bounds=view.bounds;
         bounds.size.width=newWidth;
         if (!CGRectEqualToRect(view.bounds,bounds)) view.bounds=bounds;
@@ -1036,8 +1050,8 @@ static BOOL LALocationWidthMatches(LANativeParts *parts, UIView *map, UIWindow *
     if (!group || !header || !actions || !map || ![map isDescendantOfView:group]) return NO;
     for (UIView *view in @[group,header,actions,map]) {
         CGRect rect=LACardRectInWindow(view,window);
-        if (!(LALocationRectUsable(rect) && CGRectGetWidth(rect)>=CGRectGetWidth(card)-38 &&
-              fabs(CGRectGetMidX(rect)-CGRectGetMidX(card))<=19 && LAWidthFitsAncestors(view,window,rect))) return NO;
+        if (!(LALocationRectUsable(rect) && CGRectGetWidth(rect)<=CGRectGetWidth(card)+2 &&
+              fabs(CGRectGetMidX(rect)-CGRectGetMidX(card))<=6 && LAWidthFitsAncestors(view,window,rect))) return NO;
     }
     CGRect mapRect=LACardRectInWindow(map,window), actionRect=LACardRectInWindow(actions,window);
     return CGRectGetMaxY(mapRect)<=CGRectGetMinY(actionRect)+2;
@@ -1063,7 +1077,7 @@ static LALocationWidthEdit *LAPlanLocationReflow(UIView *root, LANativeParts *pa
     if (!group || !header || !actions || !backdrop || !map) return nil;
     *reason="location-width-carrier";
     for (UIView *view=group;;view=view.superview) {
-        if (!view || view==window || !LAAddLocationFrame(frames,view,window)) return nil;
+        if (!view || view==window || !LAAddLocationFrame(frames,view,window,YES)) return nil;
         if (LAWidthFitsAncestors(view,window,target)) break;
         UIView *parent=view.superview;
         if (!parent || parent==window || parent==root.superview.superview) return nil;
@@ -1077,7 +1091,11 @@ static LALocationWidthEdit *LAPlanLocationReflow(UIView *root, LANativeParts *pa
     *reason="location-width-regions";
     for (UIView *region in @[header,actions,backdrop,map]) {
         for (UIView *view=region; view!=group; view=view.superview) {
-            if (!view || ![view isDescendantOfView:group] || !LAAddLocationFrame(frames,view,window)) return nil;
+            // The backdrop and its enclosing path must both fit the wide glass.
+            // Native content keeps its original width, even under a shared wrapper.
+            BOOL expandsWithCard=region==backdrop;
+            if (!view || ![view isDescendantOfView:group] ||
+                !LAAddLocationFrame(frames,view,window,expandsWithCard)) return nil;
         }
     }
     if (!LACollectLocationRows(frames,header,map,window,card) || !LACollectLocationRows(frames,actions,map,window,card)) return nil;
