@@ -13,7 +13,7 @@ from mkdeb import build_deb
 
 PACKAGE_ID = "com.ning.liquidalert"
 PACKAGE_NAME = "LiquidAlert"
-VERSION = "0.2.20"
+VERSION = "0.2.21"
 MIN_IOS = "15.0"
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -172,8 +172,8 @@ def build_variant(arch: str, dist_dir: str) -> dict:
         "Description: iOS 系统居中弹窗液态玻璃样式（GlassPlatter 实时模糊）\n"
         " Ning 适配；布局源自 Bilal Abdullah Gürşen 的 GlassDialog，\n"
         " 材质源自 GlassPlatter（基于 Vadim Drobinin 的 Theseus）。\n"
-        "Maintainer: Ning&Bilal Abdullah Gürşen&Vadim Drobinin\n"
-        "Author: Ning&Bilal Abdullah Gürşen&Vadim Drobinin\n"
+        "Maintainer: Ning\n"
+        "Author: Ning\n"
         f"Section: Tweaks\n"
         f"Depends: firmware (>= {MIN_IOS}), mobilesubstrate, preferenceloader\n"
     )
