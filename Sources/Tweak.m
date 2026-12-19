@@ -332,22 +332,22 @@ static void LAPlayAlertEntrance(CALayer *layer, BOOL native) {
         CABasicAnimation *fade=[CABasicAnimation animationWithKeyPath:@"opacity"];
         fade.fromValue=@0; fade.toValue=@1; fade.duration=reduced ? .16 : .21;
         fade.timingFunction=[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+        fade.fillMode=kCAFillModeBackwards;
+        if (@available(iOS 15.0, *)) fade.preferredFrameRateRange=CAFrameRateRangeMake(80,120,120);
         [layer addAnimation:fade forKey:@"la.entry.fade"];
     }
     if (reduced) return;
-    CAKeyframeAnimation *motion=[CAKeyframeAnimation animationWithKeyPath:@"transform"];
-    const CGFloat progress[]={.90,1.025,.993,1.0};
-    NSMutableArray<NSValue *> *values=[NSMutableArray array];
-    for (NSUInteger i=0;i<sizeof(progress)/sizeof(progress[0]);i++) {
-        CGFloat k=progress[i];
-        [values addObject:[NSValue valueWithCATransform3D:CATransform3DMakeScale(k,k,1)]];
-    }
+    CASpringAnimation *motion=[CASpringAnimation animationWithKeyPath:@"transform.scale"];
     motion.additive=YES;
-    motion.values=values;
-    motion.duration=.40;
-    motion.keyTimes=@[@0,@.55,@.80,@1];
-    CAMediaTimingFunction *ease=[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-    motion.timingFunctions=@[ease,ease,ease];
+    motion.fromValue=@(-0.10);
+    motion.toValue=@0.0;
+    motion.mass=1.0;
+    motion.stiffness=360.0;
+    motion.damping=20.0;
+    motion.initialVelocity=1.0;
+    motion.duration=motion.settlingDuration;
+    motion.fillMode=kCAFillModeBackwards;
+    if (@available(iOS 15.0, *)) motion.preferredFrameRateRange=CAFrameRateRangeMake(80,120,120);
     [layer addAnimation:motion forKey:@"la.entry.motion"];
 }
 
@@ -1833,16 +1833,31 @@ static void LAWillDisappear(UIAlertController *alert, SEL sel, BOOL animated) {
     state.closing=YES;
     pane.closing=YES;
     if (pane && animated) {
-        [alert.transitionCoordinator animateAlongsideTransition:^(__unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
-            pane.alpha=0;
-        } completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
-            if (ctx.isCancelled && objc_getAssociatedObject(alert,&kPresentation)==state) {
-                state.closing=NO;
-                pane.closing=NO;
-                pane.alpha=1;
-                LAQueueRefresh(alert);
-            }
-        }];
+        LAConfig config=LAGetConfig();
+        BOOL scaleExit=config.springMotion && !pane.actionSheet && !UIAccessibilityIsReduceMotionEnabled();
+        CGAffineTransform exitTransform=scaleExit ? CGAffineTransformMakeScale(.95,.95) : CGAffineTransformIdentity;
+        id<UIViewControllerTransitionCoordinator> coordinator=alert.transitionCoordinator;
+        if (coordinator) {
+            [coordinator animateAlongsideTransition:^(__unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
+                pane.alpha=0;
+                if (scaleExit) pane.card.transform=exitTransform;
+            } completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+                if (ctx.isCancelled && objc_getAssociatedObject(alert,&kPresentation)==state) {
+                    state.closing=NO;
+                    pane.closing=NO;
+                    pane.alpha=1;
+                    pane.card.transform=CGAffineTransformIdentity;
+                    LAQueueRefresh(alert);
+                }
+            }];
+        } else {
+            [UIView animateWithDuration:.18 delay:0
+                                options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseOut
+                             animations:^{
+                pane.alpha=0;
+                if (scaleExit) pane.card.transform=exitTransform;
+            } completion:nil];
+        }
     }
     ((void(*)(id,SEL,BOOL))gWillDisappear)(alert,sel,animated);
 }

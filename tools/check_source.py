@@ -214,8 +214,8 @@ def check_alert_lifecycle() -> None:
     assert mount.index("state.entryStarted=YES") < mount.index("LAPlayAlertEntrance(pane.card.layer,NO)")
     entry = section("static void LAPlayAlertEntrance(", "@implementation LAPane")
     assert "UIAccessibilityIsReduceMotionEnabled()" in entry and "if (reduced) return;" in entry
-    assert "motion.additive=YES" in entry and "motion.duration=.40" in entry
-    assert "CATransform3DMakeScale(k,k,1)" in entry
+    assert "CASpringAnimation" in entry and "motion.additive=YES" in entry
+    assert "motion.duration=motion.settlingDuration" in entry and "preferredFrameRateRange" in entry
     assert 'addAnimation:fade forKey:@"la.entry.fade"' in entry
     assert 'addAnimation:motion forKey:@"la.entry.motion"' in entry
     appeared = section("static void LADidAppear(", "static void LADidLayout(")
