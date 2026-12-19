@@ -8,6 +8,8 @@
 
 - (instancetype)initWithFrame:(CGRect)frame config:(LAConfig)config;
 - (void)updateAppearance:(LAConfig)config;
+- (void)fadeOutEffect;
+- (void)restoreEffect;
 @end
 
 // Decorative layers only; leaves the native view tree and interaction untouched.
@@ -19,6 +21,7 @@
 // Adjust only a dedicated decorative effect view, never a content container.
 @interface LAGlassPlatterFill : NSObject
 - (void)applyToView:(UIVisualEffectView *)view dark:(BOOL)dark transparency:(CGFloat)transparency;
+- (void)reset;
 @end
 
 UIBlurEffect *LAGlassPlatterMaterial(BOOL dark);

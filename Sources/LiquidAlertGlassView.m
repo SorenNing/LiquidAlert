@@ -5,9 +5,17 @@
 #import "LAGlassPlatterMath.h"
 #import <QuartzCore/QuartzCore.h>
 #import <stdlib.h>
+#import <string.h>
 
 UIBlurEffect *LAGlassPlatterMaterial(BOOL dark) {
-    return [UIBlurEffect effectWithStyle:dark ? UIBlurEffectStyleSystemUltraThinMaterialDark : UIBlurEffectStyleSystemUltraThinMaterialLight];
+    static UIBlurEffect *lightEffect;
+    static UIBlurEffect *darkEffect;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        lightEffect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialLight];
+        darkEffect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
+    });
+    return dark ? darkEffect : lightEffect;
 }
 
 @interface LAGlassPlatterFill ()
@@ -18,6 +26,14 @@ UIBlurEffect *LAGlassPlatterMaterial(BOOL dark) {
 @end
 
 @implementation LAGlassPlatterFill
+- (void)reset {
+    if (self.animator) {
+        [self.animator stopAnimation:YES];
+        self.animator = nil;
+    }
+    self.view = nil;
+}
+
 - (void)applyToView:(UIVisualEffectView *)view dark:(BOOL)dark transparency:(CGFloat)transparency {
     if (self.view==view && self.dark==dark && self.transparency==transparency) return;
     [self.animator stopAnimation:YES];
@@ -47,21 +63,36 @@ UIBlurEffect *LAGlassPlatterMaterial(BOOL dark) {
 }
 @end
 
-static CGImageRef __attribute__((cf_returns_retained)) LAGPMakeImage(const uint8_t *pixels, size_t w, size_t h, CGColorSpaceRef space) {
-    CFDataRef data=CFDataCreate(kCFAllocatorDefault,pixels,(CFIndex)(w*h*4));
-    if (!data) return NULL;
-    CGDataProviderRef provider=CGDataProviderCreateWithCFData(data);
-    CGImageRef image=provider ? CGImageCreate(w,h,8,32,w*4,space,kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,
-                                               provider,NULL,false,kCGRenderingIntentDefault) : NULL;
-    if (provider) CGDataProviderRelease(provider);
-    CFRelease(data);
+static void LAGPFreePixels(void *info, const void *data, size_t size) {
+    (void)info; (void)size;
+    free((void *)data);
+}
+
+// Takes ownership of pixels (malloc/calloc); zero-copy into CGImage.
+static CGImageRef __attribute__((cf_returns_retained)) LAGPMakeImageOwned(uint8_t *pixels, size_t w, size_t h, CGColorSpaceRef space) {
+    if (!pixels) return NULL;
+    CGDataProviderRef provider=CGDataProviderCreateWithData(NULL,pixels,w*h*4,LAGPFreePixels);
+    if (!provider) { free(pixels); return NULL; }
+    CGImageRef image=CGImageCreate(w,h,8,32,w*4,space,kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,
+                                   provider,NULL,false,kCGRenderingIntentDefault);
+    CGDataProviderRelease(provider);
     return image;
 }
 
 static NSArray *LAGPRimImages(CGSize size, CGRect body, CGFloat radius, CGFloat scale, BOOL dark, CGFloat shadeGain, CGFloat glowGain, NSString *key) {
     static NSCache<NSString *,NSArray *> *cache;
     static dispatch_once_t once;
-    dispatch_once(&once,^{ cache=[NSCache new]; cache.totalCostLimit=12*1024*1024; cache.countLimit=16; });
+    dispatch_once(&once,^{
+        cache=[NSCache new];
+        cache.totalCostLimit=6*1024*1024;
+        cache.countLimit=8;
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
+                                                          object:nil
+                                                           queue:nil
+                                                      usingBlock:^(__unused NSNotification *note) {
+            [cache removeAllObjects];
+        }];
+    });
     NSArray *cached=[cache objectForKey:key];
     if (cached) return cached;
     if (size.width*scale>3072 || size.height*scale>3072) return nil;
@@ -72,20 +103,90 @@ static NSArray *LAGPRimImages(CGSize size, CGRect body, CGFloat radius, CGFloat 
     if (!shade || !glow || !space) { free(shade); free(glow); if (space) CGColorSpaceRelease(space); return nil; }
     const double cx=CGRectGetMidX(body)*scale, cy=CGRectGetMidY(body)*scale;
     const double hw=body.size.width*scale/2, hh=body.size.height*scale/2, r=radius*scale;
+    const double skipX=hw-fmax(r,128), skipY=hh-fmax(r,128);
+    const double flatHalfW=hw-r;
+    const double flatHalfH=hh-r;
+    uint32_t *shade32=(uint32_t *)shade;
+    uint32_t *glow32=(uint32_t *)glow;
+    size_t midRowTemplate=h;
+
     for (size_t y=0;y<h;y++) {
         const double dy=(double)y+0.5-cy;
+        const double absDy=fabs(dy);
+        const size_t rowOffset=y*w;
+        const BOOL inCenterY=(skipY>0 && absDy<skipY);
+        // Inside the vertical straight band (absDy < hh - max(r, 128)), every non-zero
+        // pixel has qx > qy so LAGPRim depends solely on dx. Reuse the first computed row.
+        if (inCenterY) {
+            if (midRowTemplate<h) {
+                memcpy(shade32+rowOffset, shade32+midRowTemplate*w, w*sizeof(uint32_t));
+                memcpy(glow32+rowOffset, glow32+midRowTemplate*w, w*sizeof(uint32_t));
+                continue;
+            }
+            midRowTemplate=y;
+        }
+        const double qy=absDy-flatHalfH;
+
+        // Horizontal straight band: for x where |dx| <= flatHalfW and qy > qx,
+        // LAGPRim returns {qy - r, 0, sy} independent of dx. Fill via 32-bit word run.
+        size_t flatStart=w, flatEnd=0;
+        uint32_t flatShadeWord=0, flatGlowWord=0;
+        if (flatHalfW>0 && !inCenterY) {
+            // Condition: |dx| <= flatHalfW AND |dx| - flatHalfW < qy  =>  |dx| < flatHalfW + min(0, qy)
+            const double limit=flatHalfW+(qy<0 ? qy : 0.0);
+            if (limit>1.0) {
+                double lo=cx-limit-0.5, hi=cx+limit-0.5;
+                long s=(long)ceil(lo)+1, e=(long)floor(hi)-1;
+                if (s<0) s=0;
+                if (e>=(long)w) e=(long)w-1;
+                if (s<=e) {
+                    flatStart=(size_t)s;
+                    flatEnd=(size_t)e;
+                    LAGPRimBytes p=LAGPSampleRim(LAGPRim(0,dy,hw,hh,r),dark);
+                    uint8_t sa=LAGPBoostByte(p.shade,shadeGain);
+                    uint8_t ga=LAGPBoostByte(p.glow,glowGain);
+                    flatShadeWord=((uint32_t)sa)<<24;
+                    flatGlowWord=(uint32_t)ga | (((uint32_t)ga)<<8) | (((uint32_t)ga)<<16) | (((uint32_t)ga)<<24);
+                }
+            }
+        }
+
+        // Center zero-skip band: |dx| < skipX when inCenterY.
+        size_t zeroStart=w, zeroEnd=0;
+        if (inCenterY && skipX>1.0) {
+            double lo=cx-skipX-0.5, hi=cx+skipX-0.5;
+            long s=(long)ceil(lo)+1, e=(long)floor(hi)-1;
+            if (s<0) s=0;
+            if (e>=(long)w) e=(long)w-1;
+            if (s<=e) { zeroStart=(size_t)s; zeroEnd=(size_t)e; }
+        }
+
         for (size_t x=0;x<w;x++) {
+            if (x==zeroStart) { x=zeroEnd; continue; }
+            if (x==flatStart) {
+                if (flatShadeWord) {
+                    for (size_t fx=flatStart; fx<=flatEnd; fx++) shade32[rowOffset+fx]=flatShadeWord;
+                }
+                if (flatGlowWord) {
+                    for (size_t fx=flatStart; fx<=flatEnd; fx++) glow32[rowOffset+fx]=flatGlowWord;
+                }
+                x=flatEnd;
+                continue;
+            }
             const double dx=(double)x+0.5-cx;
-            if (fabs(dx)<hw-fmax(r,128) && fabs(dy)<hh-fmax(r,128)) continue;
+            if (inCenterY && fabs(dx)<skipX) continue;
             LAGPRimBytes p=LAGPSampleRim(LAGPRim(dx,dy,hw,hh,r),dark);
-            size_t index=(y*w+x)*4;
-            shade[index+3]=LAGPBoostByte(p.shade,shadeGain);
-            glow[index]=glow[index+1]=glow[index+2]=glow[index+3]=LAGPBoostByte(p.glow,glowGain);
+            if (p.shade) {
+                shade[(rowOffset+x)*4+3]=LAGPBoostByte(p.shade,shadeGain);
+            }
+            if (p.glow) {
+                uint8_t g=LAGPBoostByte(p.glow,glowGain);
+                glow32[rowOffset+x]=(uint32_t)g | (((uint32_t)g)<<8) | (((uint32_t)g)<<16) | (((uint32_t)g)<<24);
+            }
         }
     }
-    CGImageRef a=LAGPMakeImage(shade,w,h,space), b=LAGPMakeImage(glow,w,h,space);
+    CGImageRef a=LAGPMakeImageOwned(shade,w,h,space), b=LAGPMakeImageOwned(glow,w,h,space);
     CGColorSpaceRelease(space);
-    free(shade); free(glow);
     NSArray *images=(a && b) ? @[(__bridge id)a,(__bridge id)b] : nil;
     if (images) [cache setObject:images forKey:key cost:w*h*8];
     if (a) CGImageRelease(a);
@@ -98,6 +199,15 @@ static NSArray *LAGPRimImages(CGSize size, CGRect body, CGFloat radius, CGFloat 
 @property(nonatomic,strong) CALayer *glow;
 @property(nonatomic,strong) CALayer *shadow;
 @property(nonatomic,copy) NSString *key;
+@property(nonatomic) CGRect lastBody;
+@property(nonatomic) CGFloat lastRadius;
+@property(nonatomic) CGFloat lastScale;
+@property(nonatomic) BOOL lastDark;
+@property(nonatomic) float lastRimShade;
+@property(nonatomic) float lastRimGlow;
+@property(nonatomic) float lastCardShadow;
+@property(nonatomic,weak) UIWindow *lastWindow;
+@property(nonatomic,weak) CALayer *lastHostLayer;
 @end
 
 @implementation LAGlassPlatterChrome
@@ -115,6 +225,7 @@ static NSArray *LAGPRimImages(CGSize size, CGRect body, CGFloat radius, CGFloat 
     [self.shade removeFromSuperlayer];
     [self.glow removeFromSuperlayer];
     [self.shadow removeFromSuperlayer];
+    self.lastHostLayer=nil;
 }
 
 - (void)dealloc {
@@ -126,6 +237,24 @@ static NSArray *LAGPRimImages(CGSize size, CGRect body, CGFloat radius, CGFloat 
     if (CGRectIsEmpty(body) || CGRectIsInfinite(body) || !isfinite(radius)) { [self detach]; return; }
     UIWindow *window=view.window;
     CGFloat scale=MIN(3,MAX(1,view.traitCollection.displayScale ?: (window.screen.scale ?: UIScreen.mainScreen.scale)));
+    CALayer *hostLayer=view.layer;
+    if (self.lastHostLayer==hostLayer && self.lastWindow==window &&
+        self.shadow.superlayer==hostLayer && self.shade.superlayer==hostLayer && self.glow.superlayer==hostLayer &&
+        CGRectEqualToRect(self.lastBody,body) && self.lastRadius==radius && self.lastScale==scale &&
+        self.lastDark==dark && self.lastRimShade==config.rimShade && self.lastRimGlow==config.rimGlow &&
+        self.lastCardShadow==config.cardShadow) {
+        return;
+    }
+    self.lastHostLayer=hostLayer;
+    self.lastWindow=window;
+    self.lastBody=body;
+    self.lastRadius=radius;
+    self.lastScale=scale;
+    self.lastDark=dark;
+    self.lastRimShade=config.rimShade;
+    self.lastRimGlow=config.rimGlow;
+    self.lastCardShadow=config.cardShadow;
+
     CGRect frame=CGRectInset(body,-2,-2);
     if (window) {
         CGRect mapped=[view convertRect:frame toView:window];
@@ -136,13 +265,14 @@ static NSArray *LAGPRimImages(CGSize size, CGRect body, CGFloat radius, CGFloat 
         }
     }
     CGRect local=CGRectOffset(body,-frame.origin.x,-frame.origin.y);
-    NSString *key=[NSString stringWithFormat:@"%.3f/%.3f/%.3f/%.3f/%.3f/%.3f/%.3f/%.3f/%d/%.3f/%.3f",
-                   frame.size.width,frame.size.height,local.origin.x,local.origin.y,local.size.width,local.size.height,radius,scale,dark,config.rimShade,config.rimGlow];
+    NSString *key=[NSString stringWithFormat:@"%ld/%ld/%.2f/%.2f/%.2f/%.2f/%.2f/%.1f/%d/%.3f/%.3f",
+                   (long)llround(frame.size.width*scale),(long)llround(frame.size.height*scale),
+                   local.origin.x,local.origin.y,local.size.width,local.size.height,radius,scale,dark,config.rimShade,config.rimGlow];
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    if (self.shadow.superlayer!=view.layer) [view.layer insertSublayer:self.shadow atIndex:0];
-    if (self.shade.superlayer!=view.layer) [view.layer addSublayer:self.shade];
-    if (self.glow.superlayer!=view.layer) [view.layer addSublayer:self.glow];
+    if (self.shadow.superlayer!=hostLayer) [hostLayer insertSublayer:self.shadow atIndex:0];
+    if (self.shade.superlayer!=hostLayer) [hostLayer addSublayer:self.shade];
+    if (self.glow.superlayer!=hostLayer) [hostLayer addSublayer:self.glow];
     self.shade.frame=self.glow.frame=frame;
     self.shadow.shadowOpacity=LA_GP_SHADOW_OPACITY*config.cardShadow;
     if (![self.key isEqualToString:key]) {
@@ -193,6 +323,16 @@ static NSArray *LAGPRimImages(CGSize size, CGRect body, CGFloat radius, CGFloat 
     [self setNeedsLayout];
 }
 
+- (void)fadeOutEffect {
+    [self.fill reset];
+    self.platter.effect=nil;
+}
+
+- (void)restoreEffect {
+    BOOL dark=self.traitCollection.userInterfaceStyle==UIUserInterfaceStyleDark;
+    [self.fill applyToView:self.platter dark:dark transparency:self.appearance.glassTransparency];
+}
+
 - (void)layoutSubviews {
     [super layoutSubviews];
     if (CGRectIsEmpty(self.bounds)) return;
@@ -204,19 +344,23 @@ static NSArray *LAGPRimImages(CGSize size, CGRect body, CGFloat radius, CGFloat 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     [self.fill applyToView:self.platter dark:dark transparency:self.appearance.glassTransparency];
-    self.platter.frame=body;
-    self.platter.layer.cornerRadius=radius;
+    if (!CGRectEqualToRect(self.platter.frame,body)) self.platter.frame=body;
+    if (self.platter.layer.cornerRadius!=radius) self.platter.layer.cornerRadius=radius;
     [self.chrome applyToView:self body:body radius:radius dark:dark config:self.appearance];
     [CATransaction commit];
 }
 
 - (void)didMoveToWindow {
     [super didMoveToWindow];
-    [self setNeedsLayout];
+    if (self.window) [self setNeedsLayout];
 }
 
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
     [super traitCollectionDidChange:previousTraitCollection];
-    [self setNeedsLayout];
+    if (!previousTraitCollection ||
+        [self.traitCollection hasDifferentColorAppearanceComparedToTraitCollection:previousTraitCollection] ||
+        self.traitCollection.displayScale!=previousTraitCollection.displayScale) {
+        [self setNeedsLayout];
+    }
 }
 @end
